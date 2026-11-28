@@ -2,6 +2,8 @@ import asyncio
 import base64
 import json
 
+import pytest
+
 import vpn
 import vpn_links as links
 
@@ -605,3 +607,406 @@ def test_auto_pc_vpn_not_found_is_not_an_outage(monkeypatch):
     assert "не настроен" in status_embed(status).description
     monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://example.invalid/sub")
     assert client.required and Ops.vpn_broken(object())  # подписка задана, а сервера нет — тревога
+
+
+def test_subscription_refresh_keeps_last_usable_feed_alongside_static_keys(monkeypatch, caplog):
+    from unittest.mock import AsyncMock, MagicMock
+    monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://feed.invalid/sub")
+    monkeypatch.setattr(vpn.config, "VPN_URL", TROJAN)
+    monkeypatch.setattr(vpn.config, "PC_PROXY_ENABLED", False)
+    reply = MagicMock(status=200)
+    reply.text = AsyncMock(return_value=REALITY)
+    session = MagicMock()
+    session.return_value.__aenter__.return_value = MagicMock()
+    session.return_value.__aenter__.return_value.get.return_value.__aenter__.return_value = reply
+    monkeypatch.setattr(vpn.aiohttp, "ClientSession", session)
+    client = vpn.VPN()
+
+    def names():
+        asyncio.run(client.refresh_servers(force=True))
+        return {server.name for server in client.servers.values()}
+
+    assert names() == {"Poland", "🇩🇪 Germany"}
+    monkeypatch.setattr(vpn.config, "VPN_URL", GRPC)
+    reply.status = 503
+    assert names() == {"Sweden", "🇩🇪 Germany"}
+    reply.status = 200
+    caplog.set_level("INFO", logger="scrimbot.vpn")
+    reply.text.return_value = '{"type":"secret-feed-token"}'
+    assert names() == {"Sweden", "🇩🇪 Germany"}
+    assert "secret-feed-token" not in caplog.text
+    for body in ("temporary maintenance", '{"outbounds":7}', '{"type":"trojan","tls":42}', "vmess://W10="):
+        reply.text.return_value = body
+        assert names() == {"Sweden", "🇩🇪 Germany"}
+    reply.text.return_value = XHTTP
+    assert names() == {"Sweden", "Finland XHTTP"}
+
+
+def test_exhausted_subscription_refetches_before_normal_cache_expiry(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+    monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://feed.invalid/sub")
+    monkeypatch.setattr(vpn.config, "VPN_URL", "")
+    monkeypatch.setattr(vpn.config, "PC_PROXY_ENABLED", False)
+    now = [1_000_000.]
+    monkeypatch.setattr(vpn.time, "time", lambda: now[0])
+    reply = MagicMock(status=200)
+    reply.text = AsyncMock(return_value=REALITY)
+    session = MagicMock()
+    session.return_value.__aenter__.return_value = MagicMock()
+    session.return_value.__aenter__.return_value.get.return_value.__aenter__.return_value = reply
+    monkeypatch.setattr(vpn.aiohttp, "ClientSession", session)
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    asyncio.run(client.refresh_servers())
+    client.direct_failures = 1
+    reply.text.return_value = XHTTP
+    now[0] += 1
+    asyncio.run(client.refresh_servers())
+    assert {s.name for s in client.servers.values()} == {"🇩🇪 Germany"}
+    now[0] += 600
+    assert client.full_check_hours() <= 600 / 3600
+    asyncio.run(client.refresh_servers())
+    assert {s.name for s in client.servers.values()} == {"Finland XHTTP"}
+
+
+def test_auto_pc_proxy_is_used_only_after_explicit_routes_fail(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from runpy import run_path
+    monkeypatch.setenv("VPN_SUBSCRIPTION", "")
+    monkeypatch.setenv("VPN_URL", TROJAN)
+    monkeypatch.setenv("PC_PROXY", "auto")
+    settings = run_path(vpn.config.__file__)
+    for name in ("VPN_URL", "VPN_SUBSCRIPTION", "PC_PROXY", "PC_PROXY_ENABLED"):
+        monkeypatch.setattr(vpn.config, name, settings[name])
+    monkeypatch.setattr(vpn.config, "VPN_CHECK_GEMINI", False)
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    pc = vpn.pc_server("socks", "host.docker.internal", 10808)
+    discovery = AsyncMock(return_value=[pc])
+    monkeypatch.setattr(vpn, "find_pc_proxies", discovery)
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+    primary_ok = True
+
+    async def probe(servers):
+        return {s.fingerprint: result(s.fingerprint, 10, ok=(s == pc or primary_ok)) for s in servers}
+
+    monkeypatch.setattr(client, "probe", probe)
+    asyncio.run(client.recheck())
+    assert client.current.fingerprint == links.parse_link(TROJAN).fingerprint
+    assert discovery.await_count == 0
+    primary_ok = False
+    asyncio.run(client.recheck())
+    assert client.current and client.current.fingerprint == pc.fingerprint
+    assert client.full_check_hours() <= 600 / 3600
+    primary_ok = True
+    asyncio.run(client.recheck())
+    assert client.current.fingerprint == links.parse_link(TROJAN).fingerprint
+    assert client.full_check_hours() == vpn.config.VPN_FULL_CHECK_HOURS
+
+
+def test_unopened_xray_port_rejects_activation_and_stops_child(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+    client = vpn.VPN()
+    child = MagicMock(returncode=None)
+    child.wait = AsyncMock(return_value=0)
+    monkeypatch.setattr(vpn, "xray_accepts", AsyncMock(return_value=True))
+    monkeypatch.setattr(vpn, "_write_config", lambda *_: tmp_path / "xray.json")
+    monkeypatch.setattr(vpn.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+    monkeypatch.setattr(vpn, "_ports_open", AsyncMock(return_value=False))
+    monkeypatch.setattr(client, "_pipe_logs", AsyncMock())
+    assert not asyncio.run(client._run_main(vpn.direct_config(10809)))
+    assert not client.ready
+    child.terminate.assert_called_once()
+
+
+def test_failed_activation_tries_next_working_server(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    fast, mid, slow = (links.parse_link(url) for url in (TROJAN, GRPC, REALITY))
+    client.servers = {s.fingerprint: s for s in (fast, mid, slow)}
+    monkeypatch.setattr(vpn.config, "VPN_CHECK_GEMINI", True)
+    asked = []
+    async def answers(candidate):
+        asked.append(candidate.fingerprint)
+        return None
+
+    monkeypatch.setattr(client, "gemini_answers", answers)
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "probe", AsyncMock(return_value={
+        fast.fingerprint: result(fast.fingerprint, 10), mid.fingerprint: result(mid.fingerprint, 50),
+        slow.fingerprint: result(slow.fingerprint, 500),
+    }))
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(side_effect=[False, False, True]))
+    asyncio.run(client.recheck())
+    assert client.current and client.current.fingerprint == slow.fingerprint
+    assert asked == [fast.fingerprint, mid.fingerprint, slow.fingerprint]
+
+
+def test_unconfirmed_gemini_fallback_does_not_outrank_working_candidates(monkeypatch, tmp_path):
+    client, asked = _gemini_client(monkeypatch, tmp_path, {"a": False, "b": None, "c": True})
+    monkeypatch.setattr(vpn, "GEMINI_CHECK_TRIES", 2)
+    results = {fp: result(fp, latency) for fp, latency in (("a", 10), ("b", 20), ("c", 40))}
+    choice = asyncio.run(client._choose_with_gemini(None, results, 1000.))
+    assert asked == ["a", "b"]
+    # Общий трафик может идти через лучший оставшийся сервер, но у Gemini ещё нет подтверждения.
+    assert choice.fingerprint == "b" and choice.ok
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    client.current = choice
+    assert not client.gemini_ready
+    results = {"c": result("c", 40)}
+    client.current = asyncio.run(client._choose_with_gemini(None, results, 1000.))
+    assert client.gemini_ready
+    client.started = True
+    client.report_failure(region=True)
+    assert not client.gemini_ready
+
+
+def test_matching_fingerprint_restarts_when_probe_requires_new_fragment(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    server = links.parse_link(REALITY)
+    client.servers[server.fingerprint] = server
+    client.current = result(server.fingerprint, 10)
+    choice = result(server.fingerprint, 10)
+    choice.fragment = True
+    monkeypatch.setattr(vpn.config, "VPN_CHECK_GEMINI", False)
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    monkeypatch.setattr(client, "_current_alive", AsyncMock(return_value=False))
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "probe", AsyncMock(return_value={server.fingerprint: choice}))
+    activated = []
+    async def run_with_db(build):
+        activated.append(build(None)["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"])
+        return True
+
+    monkeypatch.setattr(client, "_run_with_db", run_with_db)
+    asyncio.run(client.recheck())
+    assert activated == ["fragment"] and client.current.fragment
+
+
+def test_quick_replacement_expands_to_remaining_and_recently_failed_nodes(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    first, second, recover = (links.parse_link(url) for url in (TROJAN, GRPC, REALITY))
+    client.servers = {s.fingerprint: s for s in (first, second, recover)}
+    client.current = result("previous", 1)
+    client.state.data["blacklist"][recover.fingerprint] = vpn.time.time()
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "_current_alive", AsyncMock(return_value=False))
+    monkeypatch.setattr(vpn.config, "VPN_CHECK_GEMINI", True)
+    monkeypatch.setattr(vpn, "quick_sample", lambda candidates, good, **kwargs: candidates[:1])
+    probed = []
+
+    async def probe(batch):
+        probed.extend(s.fingerprint for s in batch)
+        return {s.fingerprint: result(s.fingerprint, 5) for s in batch}
+
+    async def answers(route):
+        return route.fingerprint != first.fingerprint
+
+    monkeypatch.setattr(client, "probe", probe)
+    monkeypatch.setattr(client, "gemini_answers", answers)
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(side_effect=[False, True]))
+    asyncio.run(client.recheck(full=False))
+    assert client.current and client.current.fingerprint == recover.fingerprint
+    assert probed == [first.fingerprint, second.fingerprint, recover.fingerprint]
+
+
+def test_ineligible_transport_change_does_not_relabel_the_live_route(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    client = vpn.VPN()
+    client.state = vpn.VpnState(tmp_path / "vpn.json")
+    client.state.load()
+    server = links.parse_link(REALITY)
+    client.servers[server.fingerprint] = server
+    client.current = result(server.fingerprint, 10)
+    different = result(server.fingerprint, 20, "RU")
+    different.fragment = True
+    monkeypatch.setattr(vpn.config, "VPN_EXCLUDE_COUNTRIES", ["RU"])
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    monkeypatch.setattr(client, "_current_alive", AsyncMock(return_value=False))
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "probe", AsyncMock(return_value={server.fingerprint: different}))
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+    asyncio.run(client.recheck())
+    assert client.current is None and not client.gemini_ready
+
+
+def test_full_checks_prepare_two_private_standbys_and_failover_rechecks_them(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    primary, reserve, second, newcomer = [links.parse_link(url).fingerprint for url in (TROJAN, GRPC, SS, REALITY)]
+    verdicts = dict.fromkeys((primary, reserve, second, newcomer), True)
+    client, asked = _gemini_client(monkeypatch, tmp_path, verdicts)
+    client.servers = {s.fingerprint: s for s in map(links.parse_link, (TROJAN, GRPC, SS, REALITY))}
+    latency = {primary: 10, reserve: 500, second: 600, newcomer: 700}
+    async def probe(batch):
+        return {s.fingerprint: result(s.fingerprint, latency[s.fingerprint]) for s in batch}
+
+    monkeypatch.setattr(client, "probe", probe)
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "_current_alive", AsyncMock(return_value=True))
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    monkeypatch.setattr(vpn, "GEMINI_CHECK_TRIES", 2)
+    for backup in (reserve, second):
+        asked.clear()
+        asyncio.run(client.recheck())
+        assert client.current.fingerprint == primary
+        assert asked == [primary, backup]
+    saved = json.loads((tmp_path / "vpn.json").read_text())["standbys"]
+    assert set(saved) == {reserve, second} and all(isinstance(at, (int, float)) for at in saved.values())
+
+    client.started = True
+    client.report_failure(connection=True)
+    latency[newcomer] = 1
+    verdicts[reserve] = False
+    asked.clear()
+    asyncio.run(client.recheck(full=False))
+    assert client.current.fingerprint == second and client.gemini_ready
+    assert asked == [reserve, second]
+    assert reserve in client.state.data["blacklist"] and reserve not in client.state.data["standbys"]
+
+    asked.clear()
+    asyncio.run(client.recheck(full=True))
+    assert client.current.fingerprint == newcomer
+    assert len(asked) <= 2
+
+
+def test_expired_or_inconclusive_standby_does_not_skip_fresh_confirmation(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    servers = list(map(links.parse_link, (TROJAN, GRPC, REALITY)))
+    old, backup, fast = [s.fingerprint for s in servers]
+    client, asked = _gemini_client(monkeypatch, tmp_path, {backup: None, fast: True})
+    client.servers = {s.fingerprint: s for s in servers}
+    client.started = True
+    now = vpn.time.time()
+    latency = {old: 10, backup: 600, fast: 20}
+    async def probe(batch):
+        return {s.fingerprint: result(s.fingerprint, latency[s.fingerprint]) for s in batch}
+
+    monkeypatch.setattr(client, "probe", probe)
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    for age, expected in [(0, [backup, fast]), (24 * 3600, [fast])]:
+        client.current = result(old, 10)
+        client.state.data["standbys"] = {backup: now - age}
+        client.report_failure(connection=True)
+        asked.clear()
+        asyncio.run(client.recheck(full=False))
+        assert asked == expected
+        assert client.current.fingerprint == fast and client.gemini_ready
+        assert backup not in client.state.data["standbys"]
+
+
+def test_slow_confirmed_standby_makes_the_first_quick_sample():
+    servers = [links.parse_link(f"trojan://p{i}@s{i}.example.com:443#S{i}") for i in range(60)]
+    good = {server.fingerprint: 100 + i for i, server in enumerate(servers)}
+    sample = vpn.quick_sample(servers, good, standbys=(servers[-1].fingerprint,))
+    assert servers[-1] in sample and len(sample) <= vpn.QUICK_CHECK_SIZE
+
+
+def test_standby_check_keeps_a_concurrent_report_from_the_active_route(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    primary, backup = map(links.parse_link, (TROJAN, REALITY))
+    client, _ = _gemini_client(monkeypatch, tmp_path, {})
+    client.started = True
+    client.servers = {s.fingerprint: s for s in (primary, backup)}
+    async def answers(candidate):
+        if candidate.fingerprint == backup.fingerprint:
+            client.report_failure(connection=True)
+        return True
+
+    monkeypatch.setattr(client, "gemini_answers", answers)
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "probe", AsyncMock(return_value={
+        primary.fingerprint: result(primary.fingerprint, 10), backup.fingerprint: result(backup.fingerprint, 100)
+    }))
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+    monkeypatch.setattr(type(client), "ready", property(lambda self: True))
+    asyncio.run(client.recheck())
+    assert primary.fingerprint in client.state.blacklisted(vpn.time.time())
+    assert backup.fingerprint in client.state.data["standbys"] and not client.gemini_ready
+
+
+@pytest.mark.parametrize("country", [None, "RU", "NL"])
+def test_router_drops_stale_route_while_replacement_or_confirmation_is_pending(monkeypatch, tmp_path, country):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import llm
+
+    server = links.parse_link(REALITY)
+    client, _ = _gemini_client(monkeypatch, tmp_path, {})
+    client.servers[server.fingerprint] = server
+    client.current = result(server.fingerprint, 10, "DE")
+    client.current.gemini_confirmed = True
+    client.process = SimpleNamespace(returncode=None)
+    monkeypatch.setattr(llm, "VPN_CLIENT", client)
+    monkeypatch.setattr(vpn.config, "LLM_VPN_ONLY", ["gemini"])
+    monkeypatch.setattr(vpn.config, "VPN_PROXY_URL", "http://127.0.0.1:10809")
+    provider = llm.Provider("gemini", "https://example.invalid", "key", "model", proxy=vpn.config.VPN_PROXY_URL)
+    observed = result(server.fingerprint, 20, country, ok=country is not None)
+    monkeypatch.setattr(client, "_probe_one", AsyncMock(return_value=observed))
+    monkeypatch.setattr(client, "refresh_servers", AsyncMock())
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+
+    async def check():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(*_):
+            entered.set()
+            await release.wait()
+            return True if country == "NL" else {}
+
+        monkeypatch.setattr(client, "gemini_answers" if country == "NL" else "probe", pause)
+        assert not llm._vpn_unavailable(provider)
+        task = asyncio.create_task(client.recheck(full=False))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            assert llm._vpn_unavailable(provider) and not client.current.gemini_confirmed
+            assert not client.current.ok and llm.proxy_for(provider) is None
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("switch_during", ["health", "gemini"])
+def test_light_check_cannot_overwrite_newer_activation(monkeypatch, tmp_path, switch_during):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    server, newer = map(links.parse_link, (REALITY, TROJAN))
+    client, _ = _gemini_client(monkeypatch, tmp_path, {})
+    client.servers = {s.fingerprint: s for s in (server, newer)}
+    client.current = result(server.fingerprint, 10, "DE")
+    client.current.gemini_confirmed = True
+    client.process = SimpleNamespace(returncode=None)
+    replacement = result(newer.fingerprint, 5, "FI")
+    replacement.gemini_confirmed = True
+    monkeypatch.setattr(client, "_run_with_db", AsyncMock(return_value=True))
+
+    async def probe(*_):
+        if switch_during == "health":
+            await client.activate(replacement)
+        return result(server.fingerprint, 10, "NL")
+
+    async def confirm(_):
+        if switch_during == "gemini":
+            await client.activate(replacement)
+        return True
+
+    monkeypatch.setattr(client, "_probe_one", probe)
+    monkeypatch.setattr(client, "gemini_answers", confirm)
+    asyncio.run(client._current_alive())
+    assert client.current is replacement and client.gemini_ready
+    assert client.state.selected["fingerprint"] == newer.fingerprint

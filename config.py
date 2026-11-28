@@ -119,13 +119,11 @@ GEMINI_SCARCE: list[str] = [
 # Бот сам запускает Xray как локальный прокси и ходит через него к нейросетям (LLM_PROXY_FOR) и к Discord.
 VPN_SUBSCRIPTION: str = os.getenv("VPN_SUBSCRIPTION", "").strip()
 VPN_URL: str = os.getenv("VPN_URL", "").strip()
-# VPN этого компьютера (v2rayN, Hiddify, Clash, NekoRay…): auto — если VPN_SUBSCRIPTION и VPN_URL пусты, бот сам ищет
+# VPN этого компьютера (v2rayN, Hiddify, Clash, NekoRay…): auto — если ключей нет или ни один не работает, бот ищет
 # локальный прокси VPN-клиента компьютера (host.docker.internal, порты 10808, 10809, 2080, 12334, 7890, 7891, 1080)
 # и ходит через него к базе и нейросетям; off — не искать; или явно: socks5://адрес:порт / http://адрес:порт.
 PC_PROXY: str = os.getenv("PC_PROXY", "auto").strip() or "auto"
-PC_PROXY_ENABLED: bool = PC_PROXY.lower() not in ("off", "0", "no", "false", "нет") and (
-    PC_PROXY.lower() != "auto" or not (VPN_SUBSCRIPTION or VPN_URL)
-)
+PC_PROXY_ENABLED: bool = PC_PROXY.lower() not in ("off", "0", "no", "false", "нет")
 # Необязательно: брать только серверы, в названии которых есть это (регулярное выражение), например «DE|NL|Finland».
 VPN_FILTER: str = os.getenv("VPN_FILTER", "").strip()
 VPN_PORT: int = _env_int("VPN_PORT", 10809)

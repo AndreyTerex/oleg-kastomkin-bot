@@ -1,3 +1,7 @@
+import asyncio
+
+import pytest
+
 from llm import Provider, order_providers
 
 
@@ -72,6 +76,8 @@ class _FakeResponse:
         self.status, self._payload, self.headers = status, payload, {}
 
     async def json(self, content_type=None):
+        if isinstance(self._payload, (TimeoutError, ValueError)):
+            raise self._payload
         return self._payload
 
     async def __aenter__(self):
@@ -97,27 +103,48 @@ def _ok(text):
     return 200, {"choices": [{"message": {"content": text}}]}
 
 
-def test_overloaded_gemini_is_asked_again_before_falling_back(monkeypatch):
-    import asyncio
+def test_overload_tries_an_independent_provider_before_siblings_or_backoff(monkeypatch):
+    import llm
 
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(llm.asyncio, "sleep", record_sleep)
+    chain = [provider("gemini", "flash"), provider("gemini", "lite"), provider("groq", "oss")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([(503, {}), _ok("готово")])
+    reply = asyncio.run(client.complete("s", "u"))
+    assert reply.model == "groq:oss"
+    assert client._session.calls == ["flash", "oss"]
+    assert sleeps == []
+
+
+def test_overloaded_model_can_recover_after_independent_fallback_fails(monkeypatch):
     import config
     import llm
 
-    async def no_sleep(delay):
-        return None
-
-    monkeypatch.setattr(llm.asyncio, "sleep", no_sleep)
-    monkeypatch.setattr(config, "LLM_OVERLOAD_RETRIES", 3)
+    monkeypatch.setattr(config, "LLM_OVERLOAD_RETRIES", 1)
+    monkeypatch.setattr(llm, "OVERLOAD_RETRY_DELAYS", (0,))
     client = llm.LLMClient([provider("gemini", "flash"), provider("groq", "oss")])
-    busy = (503, {"error": {"message": "high demand"}})
-    client._session = _FakeSession([busy, busy, _ok("ответ gemini")])
+    client._session = _FakeSession([(503, {}), (401, {}), _ok("готово")])
     reply = asyncio.run(client.complete("s", "u"))
-    assert reply.text == "ответ gemini" and client._session.calls == ["flash", "flash", "flash"]
+    assert reply.model == "gemini:flash"
+    assert client._session.calls == ["flash", "oss", "flash"]
 
+
+def test_single_allowed_model_keeps_bounded_overload_retries(monkeypatch):
+    import config
+    import llm
+
+    monkeypatch.setattr(config, "LLM_OVERLOAD_RETRIES", 1)
+    monkeypatch.setattr(llm, "OVERLOAD_RETRY_DELAYS", (0,))
     client = llm.LLMClient([provider("gemini", "flash"), provider("groq", "oss")])
-    client._session = _FakeSession([busy, busy, busy, busy, _ok("ответ groq")])
-    reply = asyncio.run(client.complete("s", "u"))
-    assert client._session.calls == ["flash"] * 4 + ["oss"] and reply.text == "ответ groq"
+    client._session = _FakeSession([(503, {}), (503, {})])
+    with pytest.raises(llm.LLMUnavailable):
+        asyncio.run(client.complete("s", "u", only={"gemini"}))
+    assert client._session.calls == ["flash", "flash"]
 
 
 def test_scarce_gemini_models_are_not_retried_and_hand_over_to_the_next(monkeypatch):
@@ -208,6 +235,9 @@ def test_broken_vpn_sends_next_models_direct(monkeypatch):
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
+        required, current = True, object()
+        gemini_ready = property(lambda self: self.healthy)
+
         healthy = True
         broken = False
         reports = []
@@ -258,16 +288,22 @@ def test_broken_vpn_sends_next_models_direct(monkeypatch):
     assert fake.reports == [{"connection": True}]
 
 
-def test_slow_answer_through_vpn_also_marks_it_broken(monkeypatch):
+def test_confirmed_connection_timeout_marks_vpn_broken(monkeypatch):
     import asyncio
 
+    import aiohttp
     import config
     import llm
 
+    if not hasattr(aiohttp, "ConnectionTimeoutError"):
+        pytest.skip("aiohttp version does not distinguish connect timeouts")
     vpn_url = "http://127.0.0.1:10809"
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
+        required, current = True, object()
+        gemini_ready = property(lambda self: self.healthy)
+
         healthy, broken, reports = True, False, []
 
         def report_failure(self, **kwargs):
@@ -291,7 +327,7 @@ def test_slow_answer_through_vpn_also_marks_it_broken(monkeypatch):
             class Pending:
                 async def __aenter__(self_inner):
                     if proxy:
-                        raise TimeoutError()
+                        raise aiohttp.ConnectionTimeoutError()
                     return _FakeResponse(*_ok("zai напрямую"))
 
                 async def __aexit__(self_inner, *exc):
@@ -369,6 +405,9 @@ def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
+        required, current = True, object()
+        gemini_ready = property(lambda self: self.healthy)
+
         healthy, broken, waits = True, False, []
 
         def report_failure(self, **kwargs):
@@ -447,7 +486,7 @@ def test_slow_provider_leaves_time_for_fallback(monkeypatch):
         if p.name == "slow":
             await asyncio.sleep(1)
         return Reply("готово", p.model, 1)
-    monkeypatch.setattr(client, "_ask_with_retries", ask)
+    monkeypatch.setattr(client, "_ask", ask)
     async def run():
         try:
             reply = await client.complete("s", "u")
@@ -495,23 +534,59 @@ def test_rejected_key_pauses_the_whole_provider_for_hours(monkeypatch):
     assert client._session.calls == ["oss"]
 
 
-def test_budget_pool_waits_for_next_batch_but_other_models_still_answer(monkeypatch):
-    import asyncio
+@pytest.mark.parametrize("status", [402, 429])
+def test_budget_pool_pauses_claude_and_gpt_until_next_batch(status, monkeypatch):
     import time
 
     import llm
 
-    chain = [
-        Provider(name="agentrouter", url="u", api_key="a", model="claude"),
-        Provider(name="agentrouter", url="u", api_key="a", model="glm"),
-    ]
+    monkeypatch.setattr(llm, "seconds_until_agentrouter_batch", lambda: 7200)
+    chain = [provider("agentrouter", model) for model in ("gpt-6", "claude-sonnet", "glm")]
     client = llm.LLMClient(chain)
-    pool = (402, {"error": {"message": "Budget pool quota has been exhausted, please try again later"}})
-    client._session = _FakeSession([pool, _ok("glm")])
-    assert asyncio.run(client.complete("s", "u")).text == "glm"
-    wait = client._blocked_until["agentrouter:claude"] - time.time()
-    assert 0 < wait <= 12 * 3600 + 300
-    assert "agentrouter:glm" not in client._blocked_until
+    pool = (status, {"error": {"message": "Budget pool quota has been exhausted, please try again later"}})
+    client._session = _FakeSession([pool, _ok("готово"), _ok("готово")])
+    assert asyncio.run(client.complete("s", "u")).model == "agentrouter:glm"
+    assert asyncio.run(client.complete("s", "u")).model == "agentrouter:glm"
+    assert client._session.calls == ["gpt-6", "glm", "glm"]
+    for label in ("agentrouter:gpt-6", "agentrouter:claude-sonnet"):
+        assert 7195 < client._blocked_until[label] - time.time() <= 7200
+        assert client._blocked_daily[label]
+
+
+def test_another_providers_budget_pool_uses_normal_rate_limit(monkeypatch):
+    import time
+
+    import llm
+
+    monkeypatch.setattr(llm, "seconds_until_agentrouter_batch", lambda: 7200)
+    chain = [provider("groq", "gpt-first"), provider("groq", "gpt-next")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([(429, {"message": "Budget pool quota exhausted; try again in 15s"}), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "groq:gpt-next"
+    assert 10 < client._blocked_until["groq:gpt-first"] - time.time() <= 15
+
+
+@pytest.mark.parametrize("payload", [
+    {"choices": [None]}, {"choices": {"message": "bad"}}, {"choices": [{"message": ["bad"]}]},
+    {"choices": [{"message": {"content": {"text": "bad"}}}]},
+    {"choices": [{"message": {"content": [{"type": "text", "text": None}]}}]},
+])
+def test_malformed_reply_falls_back(payload):
+    import llm
+
+    client = llm.LLMClient([provider("first", "a"), provider("second", "b")])
+    client._session = _FakeSession([(200, payload), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "second:b"
+
+
+def test_valid_reply_with_malformed_usage_is_still_returned():
+    import llm
+
+    client = llm.LLMClient([provider("first", "a")])
+    status, payload = _ok("ok")
+    payload["usage"] = "unknown"
+    client._session = _FakeSession([(status, payload)])
+    assert asyncio.run(client.complete("s", "u")) == llm.Reply("ok", "first:a", 0)
 
 
 def test_seconds_until_agentrouter_batch():
@@ -542,3 +617,132 @@ def test_unknown_model_is_skipped_for_hours():
     assert client._blocked_until["agentrouter:claude-old"] > time.time() + 3600
     assert not llm.is_unknown_model(400, "Invalid image format")
     assert not llm.is_auth_error(403, "User location is not supported")
+
+
+@pytest.mark.parametrize(("required", "current", "proxy", "expected"), [
+    (True, None, "builtin", "other:b"),
+    (True, object(), "builtin", "other:b"),
+    (False, object(), "builtin", "other:b"),
+    (False, None, "builtin", "gemini:a"),
+    (True, None, "external", "gemini:a"),
+    (True, None, None, "gemini:a"),
+])
+def test_gemini_requires_confirmation_on_selected_vpn_route(monkeypatch, required, current, proxy, expected):
+    from types import SimpleNamespace
+
+    import config
+    import llm
+
+    vpn = SimpleNamespace(healthy=True, broken=False, required=required, current=current, gemini_ready=False)
+    monkeypatch.setattr(config, "VPN_PROXY_URL", "builtin")
+    monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
+    chain = [Provider("gemini", "u", "k", "a", proxy=proxy), provider("other", "b")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([_ok("ok")])
+    assert asyncio.run(client.complete("s", "u", economy=True)).model == expected
+
+def test_non_json_gateway_overload_fails_over_before_siblings():
+    import llm
+
+    chain = [provider("first", "a"), provider("first", "b"), provider("other", "c")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([(502, ValueError("HTML gateway error")), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "other:c"
+
+
+def test_rate_limit_with_string_metadata_still_falls_back():
+    import llm
+
+    client = llm.LLMClient([provider("first", "a"), provider("other", "c")])
+    client._session = _FakeSession([(429, {"error": {"message": "busy", "metadata": "unknown"}}), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "other:c"
+
+
+def test_agentrouter_regular_budget_pool_rate_limit_does_not_pause_siblings():
+    import llm
+
+    client = llm.LLMClient([provider("agentrouter", "gpt-a"), provider("agentrouter", "gpt-b")])
+    client._session = _FakeSession([(429, {"message": "Budget pool rate limit, try again in 15s"}), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "agentrouter:gpt-b"
+
+
+def test_external_proxy_region_refusal_leaves_builtin_vpn_usable(monkeypatch):
+    from types import SimpleNamespace
+
+    import config
+    import llm
+
+    failures = []
+    vpn = SimpleNamespace(report_failure=lambda **reason: failures.append(reason))
+    monkeypatch.setattr(config, "VPN_PROXY_URL", "builtin")
+    monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
+    chain = [Provider("gemini", "u", "k", "a", proxy="external"), provider("other", "b")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([(403, {"message": "not available in your country"}), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "other:b"
+    assert failures == []
+
+
+def test_overload_then_timeout_reaches_third_provider_before_any_sibling(monkeypatch):
+    import config
+    import llm
+
+    monkeypatch.setattr(config, "LLM_PROVIDER_TIMEOUT", 0.01)
+    chain = [
+        provider("agentrouter", "gpt"), provider("agentrouter", "claude"),
+        provider("gemini", "flash1"), provider("gemini", "flash2"), provider("groq", "oss"),
+    ]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([])
+    calls = []
+
+    async def ask(item, *args):
+        calls.append(item.model)
+        if item.name == "agentrouter":
+            return llm._OVERLOADED
+        if item.name == "gemini":
+            await asyncio.sleep(1)
+        return llm.Reply("ok", item.label, 0)
+
+    monkeypatch.setattr(client, "_ask", ask)
+    assert asyncio.run(client.complete("s", "u")).model == "groq:oss"
+    assert calls == ["gpt", "flash1", "oss"]
+
+def test_upstream_read_timeout_skips_siblings_before_independent_provider():
+    import llm
+
+    chain = [provider("first", "a"), provider("first", "b"), provider("other", "c")]
+    client = llm.LLMClient(chain)
+    client._session = _FakeSession([(200, TimeoutError()), _ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "other:c"
+
+@pytest.mark.parametrize("deadline", ["provider", "aiohttp"])
+def test_slow_generation_triggers_vpn_recheck_without_blacklisting(monkeypatch, deadline):
+    from types import SimpleNamespace
+
+    import config
+    import llm
+
+    reports = []
+    vpn = SimpleNamespace(healthy=True, current=object(), report_failure=lambda **reason: reports.append(reason))
+    monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
+    monkeypatch.setattr(config, "VPN_PROXY_URL", "builtin")
+    monkeypatch.setattr(config, "LLM_PROVIDER_TIMEOUT", 0.01)
+    chain = [Provider("first", "u", "k", "a", proxy="builtin"), provider("other", "b")]
+    client = llm.LLMClient(chain)
+
+    class SlowResponse(_FakeResponse):
+        async def json(self, **kwargs):
+            if deadline == "provider":
+                await asyncio.sleep(1)
+            raise TimeoutError()
+
+    class SlowSession(_FakeSession):
+        def post(self, url, **kwargs):
+            if kwargs["json"]["model"] == "a":
+                return SlowResponse(200, {})
+            return super().post(url, **kwargs)
+
+    client._session = SlowSession([_ok("ok")])
+    assert asyncio.run(client.complete("s", "u")).model == "other:b"
+    assert reports == [{}]

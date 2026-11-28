@@ -51,6 +51,8 @@ PROBE_URL = "https://www.gstatic.com/generate_204"
 GEMINI_CHECK_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 # Сколько кандидатов подряд проверять на Gemini за одну перепроверку.
 GEMINI_CHECK_TRIES = 8
+STANDBY_COUNT = 2
+STANDBY_TTL = 6 * 3600
 # Быстрая замена сбойного сервера: столько серверов (сначала работавшие раньше, затем случайные),
 # а не все сотни из подписки — полная проверка идёт по расписанию.
 QUICK_CHECK_SIZE = 48
@@ -61,6 +63,7 @@ TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 # Так подписку отдают списком ключей: многие сервисы для «незнакомых» клиентов отвечают YAML для Clash.
 SUBSCRIPTION_USER_AGENT = "v2rayN/7.0"
 SUBSCRIPTION_REFRESH = 6 * 3600
+SUBSCRIPTION_RETRY = 5 * 60
 # Упавший сервер не перепроверяем столько секунд (если есть другие рабочие).
 BLACKLIST_TTL = 2 * 3600
 # Сколько серверов проверяет один временный Xray (по порту на сервер).
@@ -124,16 +127,19 @@ class ProbeResult:
     fragment: bool = False
     # Gemini через этот сервер ответил «страна не поддерживается» — сервер не годится.
     gemini_blocked: bool = False
+    gemini_confirmed: bool = False
 
     def usable(self, excluded: set[str]) -> bool:
         return self.ok and bool(self.country) and self.country not in excluded and not self.gemini_blocked
 
 
-def quick_sample(candidates: list[Server], good: dict[str, float], size: int = QUICK_CHECK_SIZE) -> list[Server]:
-    """Серверы для быстрой замены: сначала работавшие раньше (по задержке), остальное — случайные."""
-    known = sorted((s for s in candidates if s.fingerprint in good), key=lambda s: good[s.fingerprint])
-    picked = known[:QUICK_CHECK_KNOWN]
-    rest = [s for s in candidates if s.fingerprint not in good]
+def quick_sample(candidates: list[Server], good: dict[str, float], size: int = QUICK_CHECK_SIZE,
+                 *, standbys: tuple[str, ...] = ()) -> list[Server]:
+    """Сначала резерв Gemini и ранее рабочие серверы, остальное — случайные."""
+    known = sorted((s for s in candidates if s.fingerprint in standbys or s.fingerprint in good),
+                   key=lambda s: (s.fingerprint not in standbys, good.get(s.fingerprint, float("inf"))))
+    picked = known[:min(size, QUICK_CHECK_KNOWN)]
+    rest = [s for s in candidates if s.fingerprint not in good and s.fingerprint not in standbys]
     picked += random.sample(rest, min(len(rest), max(0, size - len(picked))))
     return picked
 
@@ -228,6 +234,7 @@ class VpnState:
         data.setdefault("blacklist", {})
         data.setdefault("fragment", {})
         data.setdefault("good", {})  # отпечаток → задержка последней удачной проверки (для быстрой замены)
+        data.setdefault("standbys", {})  # sha256 → время ответа API Gemini
         data.setdefault("last_check", None)
 
     @property
@@ -239,6 +246,7 @@ class VpnState:
         return self.store.data.get("selected")
 
     def select(self, result: ProbeResult) -> None:
+        self.store.data["standbys"].pop(result.fingerprint, None)
         self.store.data["selected"] = {
             "fingerprint": result.fingerprint,
             "name": result.name,
@@ -251,16 +259,25 @@ class VpnState:
     def blacklisted(self, now: float) -> set[str]:
         return {fp for fp, at in self.store.data["blacklist"].items() if now - at < BLACKLIST_TTL}
 
+    def recent_standbys(self, now: float) -> dict[str, float]:
+        recent = {fp: at for fp, at in self.data["standbys"].items() if 0 <= now - at < STANDBY_TTL}
+        self.data["standbys"] = dict(sorted(recent.items(), key=lambda item: item[1], reverse=True)[:STANDBY_COUNT])
+        return self.data["standbys"]
+
     def record(self, results: dict[str, ProbeResult], now: float) -> None:
         blacklist = self.store.data["blacklist"]
         for fp, result in results.items():
-            if result.ok:
+            # Запрос мог упасть на уже выбранном маршруте, пока мы проверяли резерв.
+            if blacklist.get(fp, 0) > now:
+                continue
+            if result.ok and not result.gemini_blocked:
                 blacklist.pop(fp, None)
                 self.store.data["fragment"][fp] = result.fragment
                 self.store.data["good"][fp] = round(result.latency_ms or 0)
             else:
                 blacklist[fp] = now
                 self.store.data["good"].pop(fp, None)
+                self.store.data["standbys"].pop(fp, None)
         # Старые записи не копим.
         for fp in [fp for fp, at in blacklist.items() if now - at > 24 * 3600]:
             del blacklist[fp]
@@ -419,7 +436,9 @@ class VPN:
     def __init__(self) -> None:
         self.state = VpnState(Path(config.DATA_DIR) / "vpn.json")
         self.servers: dict[str, Server] = {}
-        self.fetched_at = 0.0
+        self.fetched_at: float | None = None
+        self.feed_servers: list[Server] = []
+        self.feed_failed = False
         self.process: asyncio.subprocess.Process | None = None
         self.config_path: Path | None = None
         self.current: ProbeResult | None = None
@@ -434,7 +453,7 @@ class VPN:
         self.suspect: str | None = None
         self.started = False
         self.db_tunnel_rejected = False
-        # Сколько полных проверок подряд не нашли ни одного рабочего сервера (для паузы в режиме «напрямую»).
+        # Сколько проверок подряд не нашли основной маршрут (для паузы перед повторной попыткой).
         self.direct_failures = 0
         # Найденные прокси VPN-клиента компьютера (отпечатки) — чтобы писать в лог только перемены.
         self.pc_found: tuple[str, ...] | None = None
@@ -515,48 +534,49 @@ class VPN:
 
     # --- подписка
 
+    @property
+    def auto_pc_fallback(self) -> bool:
+        return self.subscription and config.PC_PROXY_ENABLED and config.PC_PROXY.lower() == "auto"
+
     async def refresh_servers(self, force: bool = False) -> None:
-        # VPN этого компьютера ищем каждый раз (его включают и выключают), подписку качаем раз в 6 часов.
-        await self.refresh_pc_proxies()
+        if not self.auto_pc_fallback:
+            await self.refresh_pc_proxies()
         if not self.subscription:
             return
-        subscribed = {fp: server for fp, server in self.servers.items() if not fp.startswith(PC_PREFIX)}
-        if not force and time.time() - self.fetched_at < SUBSCRIPTION_REFRESH and subscribed:
+        interval = SUBSCRIPTION_RETRY if self.direct_failures or self.feed_failed else SUBSCRIPTION_REFRESH
+        if not force and self.fetched_at is not None and time.time() - self.fetched_at < interval:
             return
-        texts = []
-        if config.VPN_URL:
-            texts.append(config.VPN_URL.replace(",", "\n"))
+        static, _ = parse_subscription(config.VPN_URL.replace(",", "\n"))
         if config.VPN_SUBSCRIPTION:
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
-                    async with session.get(
-                        config.VPN_SUBSCRIPTION, headers={"User-Agent": SUBSCRIPTION_USER_AGENT}
-                    ) as response:
-                        if response.status >= 400:
-                            log.warning("VPN: подписка не скачалась — HTTP %s", response.status)
-                        else:
-                            texts.append(await response.text())
-            except (aiohttp.ClientError, TimeoutError, OSError) as error:
-                # Ссылку не выводим: в ней обычно секретный токен.
-                log.warning("VPN: подписка не скачалась (%s)", type(error).__name__)
-        servers, skipped = [], {}
-        for text in texts:
-            found, reasons = parse_subscription(text)
-            servers += found
-            for reason, count in reasons.items():
-                skipped[reason] = skipped.get(reason, 0) + count
-        if not servers and subscribed:
-            log.warning("VPN: подписка пустая или не скачалась — остаюсь на прежнем списке серверов")
-            return
-        kept, dropped = usable(servers, config.VPN_FILTER)
-        for reason, count in dropped.items():
-            skipped[reason] = skipped.get(reason, 0) + count
+            found = await self._fetch_subscription()
+            self.feed_failed = not found
+            if found:
+                self.feed_servers = found
+            elif self.feed_servers:
+                log.warning("VPN: сохраняю прежние серверы подписки до следующей попытки")
+        kept, _ = usable(static + self.feed_servers, config.VPN_FILTER)
         pc = {fp: server for fp, server in self.servers.items() if fp.startswith(PC_PREFIX)}
         self.servers = {server.fingerprint: server for server in kept} | pc
         self.fetched_at = time.time()
-        details = ", ".join(f"{reason}: {count}" for reason, count in skipped.items())
-        log.info("VPN: в подписке серверов %d, к проверке %d%s", len(servers), len(kept),
-                 f" (пропущено — {details})" if details else "")
+        log.info("VPN: к проверке серверов из подписки и ключей: %d", len(kept))
+
+    async def _fetch_subscription(self) -> list[Server]:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+                async with session.get(
+                    config.VPN_SUBSCRIPTION, headers={"User-Agent": SUBSCRIPTION_USER_AGENT}
+                ) as response:
+                    if response.status >= 400:
+                        log.warning("VPN: подписка не скачалась — HTTP %s", response.status)
+                        return []
+                    servers, skipped = parse_subscription(await response.text())
+        except (aiohttp.ClientError, TimeoutError, OSError, UnicodeError) as error:
+            log.warning("VPN: подписка не скачалась (%s)", type(error).__name__)
+            return []
+        kept, dropped = usable(servers, config.VPN_FILTER)
+        if skipped or dropped:
+            log.info("VPN: пропущено записей подписки: %d", sum(skipped.values()) + sum(dropped.values()))
+        return kept
 
     async def refresh_pc_proxies(self) -> bool:
         """Найти прокси VPN-клиента компьютера. True — набор найденных изменился."""
@@ -676,8 +696,7 @@ class VPN:
         if server is None:
             return False
         if not await self._run_with_db(lambda db: main_config(server, result.fragment, config.VPN_PORT, db)):
-            log.warning("VPN: Xray не принимает ключ «%s» — пропускаю", server.name)
-            self.invalid.add(server.fingerprint)
+            log.warning("VPN: Xray не запустился на сервере «%s»", server.name)
             return False
         self.current = result
         self.broken_until = 0.0
@@ -731,13 +750,19 @@ class VPN:
         if self.config_path is not None:
             self.config_path.unlink(missing_ok=True)
         self.config_path = _write_config(data, ".main.json")
-        self.process = await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(
             config.XRAY_BIN, "run", "-c", str(self.config_path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=XRAY_ENV,
         )
-        asyncio.create_task(self._pipe_logs(self.process))
-        if not await _ports_open([config.VPN_PORT]):
-            log.warning("VPN: основной Xray не открыл порт — попробую другой сервер при следующей проверке")
+        asyncio.create_task(self._pipe_logs(process))
+        try:
+            if not await _ports_open([config.VPN_PORT]) or process.returncode is not None:
+                log.warning("VPN: основной Xray не открыл порт")
+                return False
+            self.process = process
+        finally:
+            if self.process is not process:
+                await _stop(process)
         return True
 
     async def _pipe_logs(self, process: asyncio.subprocess.Process) -> None:
@@ -769,12 +794,18 @@ class VPN:
     @property
     def broken(self) -> bool:
         """Xray запущен, но сервер только что уронил соединение — ждём, пока проверка найдёт рабочий."""
-        return self.ready and time.time() < self.broken_until
+        return self.ready and not self.healthy
 
     @property
     def healthy(self) -> bool:
         """Через прокси можно ходить: Xray запущен и недавно не ронял соединения."""
-        return self.ready and time.time() >= self.broken_until
+        return self.ready and (self.current is None or self.current.ok) and time.time() >= self.broken_until
+
+    @property
+    def gemini_ready(self) -> bool:
+        current = self.current
+        return bool(self.healthy and current and current.usable(self.excluded)
+                    and (not config.VPN_CHECK_GEMINI or current.gemini_confirmed))
 
     def report_failure(self, *, region: bool = False, connection: bool = False) -> None:
         """Нейросеть не достучалась через прокси: сразу перепроверить (не чаще раза в минуту).
@@ -797,6 +828,8 @@ class VPN:
         if region and self.current is not None:
             # Выход сервера в стране, куда нейросеть не пускает, — этот сервер больше не выбираем.
             self.state.data["blacklist"][self.current.fingerprint] = now
+            self.current.gemini_confirmed = False
+            self.current.gemini_blocked = True
             self.need_full = True
         if self.current is None and not region:
             # Уже напрямую: новый поиск сервера пойдёт по расписанию, не гоняем проверки на каждый запрос.
@@ -819,6 +852,7 @@ class VPN:
             except Exception:
                 log.exception("VPN: ошибка при перепроверке серверов")
             delay = max(60, config.VPN_RECHECK_MINUTES * 60)
+            delay = min(delay, self.full_check_hours() * 3600)
 
     def _full_check_due(self) -> bool:
         last = (self.state.data.get("last_check") or {}).get("at") or 0
@@ -826,23 +860,43 @@ class VPN:
 
     def full_check_hours(self) -> float:
         """Пауза между полными проверками. Без рабочего сервера — чаще, но с каждой неудачей всё реже."""
-        if self.current:
+        if self.current and not (self.subscription and self.direct_failures):
             return config.VPN_FULL_CHECK_HOURS
-        backoff = DIRECT_RETRY_HOURS * 2 ** max(0, self.direct_failures - 1)
+        initial = SUBSCRIPTION_RETRY / 3600 if self.subscription else DIRECT_RETRY_HOURS
+        backoff = initial * 2 ** min(16, max(0, self.direct_failures - 1))
         return min(config.VPN_FULL_CHECK_HOURS, backoff)
 
     async def _current_alive(self) -> bool:
         """Лёгкая проверка: один запрос через уже запущенный Xray, без перебора всех серверов."""
-        current = self.current
-        server = self.servers.get(current.fingerprint) if current else None
-        if server is None or self.process is None or self.process.returncode is not None:
+        current, process = self.current, self.process
+        if current is None:
+            return False
+        server = self.servers.get(current.fingerprint)
+        if server is None or process is None or process.returncode is not None:
+            current.ok = current.gemini_confirmed = False
             return False
         timeout = aiohttp.ClientTimeout(total=config.VPN_PROBE_TIMEOUT)
         async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(force_close=True)) as session:
             result = await self._probe_one(session, config.VPN_PORT, server, current.fragment)
+        if self.current is not current or self.process is not process:
+            return False
         if not result.usable(self.excluded):
+            current.ok = current.gemini_confirmed = False
             log.info("VPN: текущий сервер «%s» перестал подходить — проверяю остальные", current.name)
             return False
+        if current.country != result.country:
+            current.ok = current.gemini_confirmed = False
+        if config.VPN_CHECK_GEMINI:
+            if current.gemini_confirmed:
+                result.gemini_confirmed = True
+            else:
+                verdict = await self.gemini_answers(result)
+                if self.current is not current or self.process is not process:
+                    return False
+                result.gemini_confirmed = verdict is True
+                if verdict is False:
+                    current.gemini_blocked = True
+                    return False
         self.current = result
         self.broken_until = 0.0
         self.state.select(result)
@@ -879,31 +933,74 @@ class VPN:
             await _stop(process)
             path.unlink(missing_ok=True)
 
-    async def _choose_with_gemini(self, current: str | None, results: dict[str, ProbeResult], now: float):
-        """Выбор сервера; если Олег ходит через VPN к Gemini — только того, через который Gemini отвечает."""
+    async def _confirm_gemini(self, choice: ProbeResult, now: float, checked: set[str]) -> bool:
+        checked.add(choice.fingerprint)
+        verdict = await self.gemini_answers(choice)
+        choice.gemini_confirmed = verdict is True
+        if not choice.gemini_confirmed:
+            self.state.data["standbys"].pop(choice.fingerprint, None)
+        if verdict is False:
+            log.info("VPN: через «%s» (%s) Gemini не пускает — пропускаю сервер", choice.name, choice.country)
+            choice.gemini_blocked = True
+            self.state.data["blacklist"][choice.fingerprint] = now
+        return choice.gemini_confirmed
+
+    async def _choose_with_gemini(
+        self, current: str | None, results: dict[str, ProbeResult], now: float, checked: set[str] | None = None,
+        standbys: tuple[str, ...] = (),
+    ) -> ProbeResult | None:
+        """Выбирает сервер с подтверждением Gemini, при неопределённом ответе — для общего трафика."""
         choose_args = (self.excluded, config.VPN_SWITCH_THRESHOLD, config.VPN_SWITCH_MIN_GAIN_MS)
-        choice = choose(current, results, *choose_args)
         if not config.VPN_CHECK_GEMINI:
-            return choice
-        first = choice
-        for _ in range(GEMINI_CHECK_TRIES):
+            return choose(current, results, *choose_args)
+        if checked is None:
+            checked = set()
+        remaining = {fp: result for fp, result in results.items() if fp not in checked}
+        while len(checked) < GEMINI_CHECK_TRIES:
+            preferred = {fp: remaining[fp] for fp in standbys if fp in remaining}
+            choice = choose(None, preferred, *choose_args) or choose(current, remaining, *choose_args)
             if choice is None:
                 break
-            verdict = await self.gemini_answers(choice)
-            if verdict is True:
+            if await self._confirm_gemini(choice, now, checked):
                 return choice
-            if verdict is False:
-                log.info("VPN: через «%s» (%s) Gemini не пускает — пропускаю сервер", choice.name, choice.country)
-                choice.gemini_blocked = True
-                self.state.data["blacklist"][choice.fingerprint] = now
-            else:
-                choice.ok = False  # не ответил на проверку — в этот раз не берём
-            choice = choose(current, results, *choose_args)
-        # Проверка не удалась ни разу (сеть, неверный ключ) — не оставляем бота без VPN из-за неё.
-        if first is not None and not first.gemini_blocked and choice is None:
-            first.ok = True
-            return first
-        return choice
+            remaining.pop(choice.fingerprint)
+        # Сеть или ключ подвели: общий трафик может идти через сервер без подтверждения Gemini.
+        return choose(current, results, *choose_args)
+
+    async def _check_standby(self, results: dict[str, ProbeResult], now: float, checked: set[str]) -> None:
+        """Один оставшийся запрос полной проверки — на один из двух лучших запасных серверов."""
+        if len(checked) >= GEMINI_CHECK_TRIES:
+            return
+        alternatives = sorted((r for fp, r in results.items() if fp not in checked
+                               and not fp.startswith(PC_PREFIX) and r.usable(self.excluded)),
+                              key=lambda r: r.latency_ms or float("inf"))[:STANDBY_COUNT]
+        if alternatives:
+            recent = self.state.data["standbys"]
+            candidate = min(alternatives, key=lambda r: recent.get(r.fingerprint, 0))
+            if await self._confirm_gemini(candidate, now, checked):
+                recent[candidate.fingerprint] = now
+                self.state.recent_standbys(now)
+
+    def _running_route(self, result: ProbeResult) -> bool:
+        return bool(self.ready and self.current and self.current.fingerprint == result.fingerprint
+                    and self.current.fragment == result.fragment)
+
+    async def _select_route(
+        self, current: str | None, results: dict[str, ProbeResult], now: float, checked: set[str],
+        standbys: tuple[str, ...] = (),
+    ) -> ProbeResult | None:
+        for _ in results:
+            choice = await self._choose_with_gemini(current, results, now, checked, standbys)
+            if choice is None:
+                break
+            if self._running_route(choice):
+                self.current = choice
+                self.state.select(choice)
+                return choice
+            if await self.activate(choice):
+                return choice
+            choice.ok = False
+        return None
 
     async def recheck(self, full: bool = True) -> dict | None:
         """full=False — сначала лёгкая проверка текущего сервера; полная — только если он не отвечает."""
@@ -928,61 +1025,67 @@ class VPN:
             await self.refresh_servers()
             now = time.time()
             blocked = self.state.blacklisted(now)
+            recent = self.state.recent_standbys(now)
+            standbys = tuple(recent) if config.VPN_CHECK_GEMINI and self.current and not alive else ()
             current = self.current.fingerprint if self.current else None
-            candidates = [
-                server for fp, server in self.servers.items()
-                if fp not in self.invalid and fp not in blocked
-            ]
-            results = {}
+            pool = [server for fp, server in self.servers.items() if fp not in self.invalid
+                    and not (self.auto_pc_fallback and fp.startswith(PC_PREFIX))]
+            candidates = [s for s in pool if s.fingerprint not in blocked]
+            batches = []
             if quick:
-                # Текущий сервер сбоит: сначала быстро ищем замену среди недавно работавших.
-                results = await self.probe(quick_sample(candidates, self.state.data["good"]))
-                if not any(result.usable(self.excluded) for result in results.values()):
-                    quick = False  # среди выборки рабочих нет — проверяем всё
-            if not quick:
-                results.update(await self.probe([s for s in candidates if s.fingerprint not in results]))
-            if not any(result.usable(self.excluded) for result in results.values()):
-                # Все проверенные мимо — даём шанс недавно упавшим.
-                retry = [self.servers[fp] for fp in blocked if fp in self.servers and fp not in results]
-                if retry:
-                    results.update(await self.probe(retry))
+                sample = quick_sample(candidates, self.state.data["good"], standbys=standbys)
+                sampled = {s.fingerprint for s in sample}
+                batches.append(sample)
+                candidates = [s for s in candidates if s.fingerprint not in sampled]
+            batches.extend((candidates, [s for s in pool if s.fingerprint in blocked]))
+            previous = self.current.name if self.current else None
+            results, choice = {}, None
+            checked: set[str] = set()
+            for index, batch in enumerate(batches):
+                if not batch:
+                    continue
+                if index:
+                    quick = False
+                found = await self.probe(batch)
+                results.update(found)
+                choice = await self._select_route(current, found, now, checked, standbys)
+                if choice is not None:
+                    break
+            if choice is None:
+                quick = False
+                self.direct_failures += 1
+                if self.auto_pc_fallback:
+                    await self.refresh_pc_proxies()
+                    local = await self.probe([s for fp, s in self.servers.items() if fp.startswith(PC_PREFIX)])
+                    choice = await self._select_route(current, local, now, checked)
+                    results.update(local)
+            else:
+                self.direct_failures = 0
+                if full and not quick and choice.gemini_confirmed and config.VPN_CHECK_GEMINI:
+                    await self._check_standby(results, now, checked)
             self.state.record(results, now)
-            choice = await self._choose_with_gemini(current, results, now)
             working = sum(1 for result in results.values() if result.usable(self.excluded))
             wrong_country = sum(
                 1 for result in results.values() if result.ok and result.country in self.excluded
             )
             if choice is None:
-                if current in results and results[current].ok and self.ready:
+                if current in results and results[current].ok and self._running_route(results[current]):
                     self.current = results[current]  # выход неудачный, но связь есть — лучше, чем ничего
                 else:
                     await self.activate_direct(quiet=True)
-                if not quick and self.current is None:
-                    self.direct_failures += 1
                 log.warning(
                     "VPN: проверено %d, рабочих 0%s — %s",
                     len(results), f" (выход в исключённых странах: {wrong_country})" if wrong_country else "",
                     f"остаюсь на «{self.current.name}»" if self.current else
                     f"работаю напрямую, следующая попытка через {self.full_check_hours() * 60:.0f} мин",
                 )
-            elif choice.fingerprint != current or self.process is None:
-                previous = self.current.name if self.current else None
-                if await self.activate(choice):
-                    log.info(
-                        "VPN: проверено %d, рабочих %d, выбран «%s» (%s, %.0f мс)%s%s",
-                        len(results), working, choice.name, choice.country, choice.latency_ms or 0,
-                        ", с фрагментацией" if choice.fragment else "",
-                        f", вместо «{previous}»" if previous and previous != choice.name else "",
-                    )
             else:
-                self.current = choice
-                self.state.select(choice)
                 log.info(
-                    "VPN: проверено %d, рабочих %d, остаюсь на «%s» (%s, %.0f мс)",
+                    "VPN: проверено %d, рабочих %d, выбран «%s» (%s, %.0f мс)%s%s",
                     len(results), working, choice.name, choice.country, choice.latency_ms or 0,
+                    ", с фрагментацией" if choice.fragment else "",
+                    f", вместо «{previous}»" if previous and previous != choice.name else "",
                 )
-            if self.current is not None:
-                self.direct_failures = 0
             self.last_summary = {"at": now, "checked": len(results), "working": working}
             if not quick:
                 # Время полной проверки — от него считается следующая по расписанию; быструю не учитываем.
