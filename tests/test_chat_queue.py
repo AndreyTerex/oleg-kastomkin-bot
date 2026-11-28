@@ -1,13 +1,15 @@
 import asyncio
-from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
+import aiohttp
 import discord
+import pytest
 
 from cogs import chat as chat_module
 from cogs.chat import (
-    Chat, ChannelState, enqueue, is_bare_call, next_pending, pick_variant, question_lines, salvage_variants,
+    Chat, is_bare_call, pick_variant, question_lines, salvage_variants,
 )
 
 NOW = datetime.now(timezone.utc)
@@ -30,28 +32,13 @@ def test_bare_call_detection():
     assert not is_bare_call("олег привет")
 
 
-def test_queue_keeps_latest_per_person_and_skips_answered_and_old():
-    pending = deque(maxlen=5)
-    enqueue(pending, msg(1, 10, "олег а"))
-    enqueue(pending, msg(2, 20, "олег б"))
-    enqueue(pending, msg(3, 10, "олег а уточню"))
-    assert [m.id for m in pending] == [2, 3]
-    state = ChannelState()
-    state.pending = pending
-    state.answered.append(2)
-    enqueue(state.pending, msg(4, 30, "старьё", age=9999))
-    assert next_pending(state).id == 3
-    assert next_pending(state) is None
-
-
-def test_question_lines_join_consecutive_messages_and_quote():
+def test_explicit_reply_only_quotes_referenced_turn():
     me = NS(id=99)
     quoted = msg(5, 40, "кто идёт на топ?", age=100)
-    history = [msg(6, 30, "привет", age=60), msg(7, 10, "олег", age=20), msg(8, 10, "кого банить?", age=5)]
     question = msg(9, 10, "против Зеда", reference=NS(resolved=quoted))
-    lines = question_lines(question, history + [question], me)
+    lines = question_lines(question, me, lambda user_id: False)
     assert lines[0] == "(в ответ на сообщение P40: «кто идёт на топ?»)"
-    assert lines[1:] == ["P10: олег", "P10: кого банить?", "P10: против Зеда"]
+    assert lines[1:] == ["P10: против Зеда"]
 
 
 def test_salvage_variants_from_cut_json():
@@ -63,40 +50,286 @@ def test_salvage_variants_from_cut_json():
     assert pick_variant('{"oops": 1') is None
 
 
-def test_calls_while_busy_are_all_answered(monkeypatch):
-    cog = Chat.__new__(Chat)
-    cog.channels = {}
-    answered = []
+class ChatFixture:
+    def __init__(self, monkeypatch):
+        monkeypatch.setattr(chat_module, "USER_COOLDOWN", 0)
+        monkeypatch.setattr(chat_module, "CHANNEL_COOLDOWN", 0)
+        self.prompts = []
+        self.replies = []
+        self.messages = []
+        self.guild = NS(id=1, me=NS(id=99), get_member=lambda uid: None, members=[])
+        self.channel = NS(
+            id=1, history=self.history, fetch_message=self.fetch_message,
+            typing=nullcontext, permissions_for=lambda member: NS(send_messages=True),
+        )
+        self.cog = Chat(NS(user=self.guild.me, get_cog=lambda name: None,
+                           tree=NS(get_commands=lambda **kw: [])))
+        self.cog.client = NS(enabled=True, complete=self.complete)
 
-    async def answer_once(message, *, called, queued):
-        if message.id == 1:
-            # пока думаем над первым, пришли ещё два зова от разных людей и уточнение от первого
-            await cog.answer(msg(2, 20, "олег б"), called=True)
-            await cog.answer(msg(3, 30, "олег в"), called=True)
-            await cog.answer(msg(4, 20, "олег б, точнее так"), called=True)
-        answered.append(message.id)
+    async def history(self, **kwargs):
+        for message in reversed(self.messages):
+            if message.id < kwargs["before"].id:
+                yield message
 
-    async def wait_followup(message):
+    async def fetch_message(self, message_id):
+        return next(message for message in self.messages if message.id == message_id)
+
+    async def complete(self, system, prompt, **kwargs):
+        self.prompts.append(prompt)
+        return NS(text="Ответ на вопрос.", model="fixture", tokens=4)
+
+    def message(self, mid, author, text, **kwargs):
+        message = msg(mid, author, text, **kwargs)
+        message.author.bot = author == 99
+        message.guild, message.channel = self.guild, self.channel
+        message.type = discord.MessageType.reply if message.reference else discord.MessageType.default
+        message.mentions, message.role_mentions = [], []
+
+        async def reply(text, **options):
+            assert not options["mention_author"] and not options["allowed_mentions"].everyone
+            self.replies.append((mid, text))
+
+        message.reply = reply
+        self.messages.append(message)
         return message
 
-    cog.answer_once = answer_once
-    cog.wait_followup = wait_followup
-    asyncio.run(cog.answer(msg(1, 10, "олег а"), called=True))
-    assert answered == [1, 3, 4]
-    assert not cog.state(1).busy
+
+def test_busy_calls_answer_each_question_once_with_its_own_context(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 11, "Олег, какие новости?", age=3)
+    second = chat.message(2, 20, "Олег, кто играет?", age=2)
+    third = chat.message(3, 20, "Олег, где расписание?", age=1)
+
+    async def complete(system, prompt, **kwargs):
+        if not chat.prompts:
+            for message in (second, third, second):
+                await chat.cog.on_message(message)
+        return await chat.complete(system, prompt, **kwargs)
+
+    chat.cog.client.complete = complete
+    async def run():
+        await chat.cog.on_message(first)
+        await chat.cog.on_message(second)
+
+    asyncio.run(run())
+    assert [target for target, _ in chat.replies] == [1, 2, 3]
+    assert "где расписание" not in chat.prompts[1]
+    question = chat.prompts[2].split("<question>")[1].split("</question>")[0]
+    assert "где расписание" in question and "кто играет" not in question
 
 
-def test_bare_call_waits_for_the_question():
-    cog = Chat.__new__(Chat)
-    followup = msg(2, 10, "как контрить Зеда")
+@pytest.mark.parametrize("addressed", [False, True])
+def test_bare_call_consumes_followup_once_even_while_busy(monkeypatch, addressed):
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 11, "Олег, какие новости?")
+    bare = chat.message(2, 20, "Олег")
+    second = chat.message(3, 20, ("Олег, " if addressed else "") + "где расписание?")
 
-    async def wait_for(event, check, timeout):
-        assert event == "message" and check(followup)
-        return followup
+    async def complete(system, prompt, **kwargs):
+        if not chat.prompts:
+            waiting = asyncio.create_task(chat.cog.on_message(bare))
+            await asyncio.sleep(0)
+            await chat.cog.on_message(second)
+            await waiting
+        return await chat.complete(system, prompt, **kwargs)
 
-    cog.bot = NS(wait_for=wait_for)
-    assert asyncio.run(cog.wait_followup(msg(1, 10, "Олег"))) is followup
-    assert asyncio.run(cog.wait_followup(msg(3, 10, "Олег, как дела?"))).id == 3
+    chat.cog.client.complete = complete
+    asyncio.run(chat.cog.on_message(first))
+    assert [target for target, _ in chat.replies] == [1, 3]
+
+
+def test_bare_call_does_not_redirect_a_reply_to_another_player(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    quoted = chat.message(1, 30, "Кто на миде?")
+    bare = chat.message(2, 20, "Олег")
+    elsewhere = chat.message(3, 20, "Я", reference=NS(resolved=quoted))
+    followup = chat.message(4, 20, "где расписание?")
+
+    async def run():
+        waiting = asyncio.create_task(chat.cog.on_message(bare))
+        await asyncio.sleep(0)
+        await chat.cog.on_message(elsewhere)
+        await chat.cog.on_message(followup)
+        await waiting
+
+    asyncio.run(run())
+    assert [target for target, _ in chat.replies] == [4]
+
+
+def test_unresolved_reply_uses_referenced_bot_message(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    chat.message(1, 99, "В резерве Петя.", age=2)
+    chat.message(2, 20, "совсем другой вопрос", age=1)
+    question = chat.message(3, 20, "А почему?", reference=NS(message_id=1, channel_id=1, resolved=None))
+    asyncio.run(chat.cog.on_message(question))
+    assert chat.replies == [(3, "Ответ на вопрос.")]
+    focused = chat.prompts[0].split("<question>")[1].split("</question>")[0]
+    assert "В резерве Петя" in focused and "совсем другой вопрос" not in focused
+
+
+def test_followup_about_old_roster_uses_live_lobby_at_answer_time(monkeypatch):
+    from cogs.lobby import Lobby
+
+    chat = ChatFixture(monkeypatch)
+    lobby = Lobby(chat.cog.bot)
+    chat.cog.bot.get_cog = {"Lobby": lobby}.get
+    players = {uid: NS(id=uid, display_name=name, bot=False, name=name, global_name=None)
+               for uid, name in [(55, "Миша"), (66, "Аня")]}
+    chat.guild.get_member = players.get
+    lobby.store.data["123"] = record = {
+        "guild_id": 1, "created_at": NOW.timestamp(), "in": [55], "sub": [], "out": [],
+    }
+    quote = msg(1, 99, "Ближайший сбор: играет Миша.")
+    first = chat.message(2, 11, "Олег, какие новости?")
+    followup = chat.message(3, 20, "а сейчас", reference=NS(resolved=quote))
+
+    async def complete(system, prompt, **kwargs):
+        if not chat.prompts:
+            await chat.cog.on_message(followup)
+            record["in"] = [66]
+        return await chat.complete(system, prompt, **kwargs)
+
+    chat.cog.client.complete = complete
+    asyncio.run(chat.cog.on_message(first))
+    assert [target for target, _ in chat.replies] == [2, 3]
+    facts = chat.prompts[-1].split("</context>")[0]
+    assert "Играют: Аня" in facts and "Миша" not in facts
+
+
+def test_quoted_opted_out_text_is_not_in_prompt(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    chat.cog.store.data["optout"] = [77]
+    quote = chat.message(1, 77, "личная реплика", age=1)
+    question = chat.message(2, 20, "Олег, что думаешь?", reference=NS(resolved=quote))
+    asyncio.run(chat.cog.on_message(question))
+    assert chat.replies and "личная реплика" not in chat.prompts[0]
+
+
+def test_history_http_failure_still_delivers_direct_reply(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    async def history(**kwargs):
+        raise discord.Forbidden(NS(status=403, reason="Forbidden"), "Missing permissions")
+        yield
+
+    chat.channel.history = history
+    question = chat.message(1, 11, "Олег, какие новости?")
+    asyncio.run(chat.cog.on_message(question))
+    assert chat.replies == [(1, "Ответ на вопрос.")]
+    assert "какие новости" in chat.prompts[0]
+
+
+@pytest.mark.parametrize("unavailable", ["history", "reference", "send"])
+def test_discord_disconnect_isolated_to_current_request(monkeypatch, unavailable):
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 11, "Олег, какие новости?")
+    reference = NS(resolved=None, channel_id=1, message_id=99) if unavailable == "reference" else None
+    second = chat.message(2, 20, "Олег, где расписание?", reference=reference)
+    third = chat.message(3, 21, "Олег, кто играет?")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def complete(system, prompt, **kwargs):
+        if not chat.prompts:
+            started.set()
+            await release.wait()
+        return await chat.complete(system, prompt, **kwargs)
+
+    async def disconnected(*args, **kwargs):
+        raise aiohttp.ServerDisconnectedError()
+
+    async def history(**kwargs):
+        if kwargs["before"].id == 2:
+            raise aiohttp.ServerDisconnectedError()
+        async for message in chat.history(**kwargs):
+            yield message
+
+    chat.cog.client.complete = complete
+    if unavailable == "history":
+        chat.channel.history = history
+    elif unavailable == "reference":
+        chat.channel.fetch_message = disconnected
+    else:
+        second.reply = disconnected
+
+    async def run():
+        thinking = asyncio.create_task(chat.cog.on_message(first))
+        await started.wait()
+        try:
+            await chat.cog.on_message(second)
+            await chat.cog.on_message(third)
+        finally:
+            release.set()
+        await thinking
+
+    asyncio.run(run())
+    assert [target for target, _ in chat.replies] == ([1, 3] if unavailable == "send" else [1, 2, 3])
+    assert len(chat.prompts) == 3 and "где расписание?" in chat.prompts[1]
+
+
+def test_timeout_reports_failure_and_drains_next_call(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 11, "Олег, какие новости?")
+    second = chat.message(2, 20, "Олег, где расписание?")
+
+    async def complete(system, prompt, **kwargs):
+        if "какие новости?" in prompt.split("<question>")[1].split("</question>")[0]:
+            await chat.cog.on_message(second)
+            raise TimeoutError
+        return await chat.complete(system, prompt, **kwargs)
+
+    chat.cog.client.complete = complete
+    asyncio.run(chat.cog.on_message(first))
+    assert [target for target, _ in chat.replies] == [1, 2]
+    assert "позже" in chat.replies[0][1].lower()
+    assert chat.replies[1][1] == "Ответ на вопрос."
+
+
+def test_overflow_and_expired_calls_get_addressed_feedback(monkeypatch):
+    monkeypatch.setattr(chat_module, "PENDING_LIMIT", 1)
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 11, "Олег, какие новости?")
+    stale = chat.message(2, 20, "Олег, где расписание?", age=9999)
+    overflow = chat.message(3, 33, "Олег, кто играет?")
+    async def complete(system, prompt, **kwargs):
+        if not chat.prompts:
+            await chat.cog.on_message(stale)
+            await chat.cog.on_message(overflow)
+        return await chat.complete(system, prompt, **kwargs)
+
+    chat.cog.client.complete = complete
+    asyncio.run(chat.cog.on_message(first))
+    assert sorted(target for target, _ in chat.replies) == [1, 2, 3]
+    responses = dict(chat.replies)
+    assert responses[1] == "Ответ на вопрос."
+    assert "очеред" in responses[2].lower() and "очеред" in responses[3].lower()
+
+
+def test_replayed_action_runs_once_in_flight_and_after_another_call(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    first = chat.message(1, 10, "Олег, запомни эту катку")
+    second = chat.message(2, 10, "Олег, запомни другую катку")
+    started, release = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def remember(message):
+        writes.append(message.id)
+        if message.id == 1 and len(writes) == 1:
+            started.set()
+            await release.wait()
+        return True
+
+    chat.cog.handle_memory = remember
+
+    async def run():
+        task = asyncio.create_task(chat.cog.on_message(first))
+        await started.wait()
+        await chat.cog.on_message(first)
+        release.set()
+        await task
+        await chat.cog.on_message(second)
+        await chat.cog.on_message(first)
+
+    asyncio.run(run())
+    assert writes == [1, 2]
 
 
 def test_reply_falls_back_when_message_deleted():

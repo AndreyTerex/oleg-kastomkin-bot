@@ -44,24 +44,24 @@ def parse(data: dict | None) -> Action | None:
     who = raw.get("who")
     if isinstance(who, str):
         who = [who]
-    if not isinstance(who, list):
+    if not isinstance(who, list) or not 1 <= len(who) <= MAX_TARGETS:
         return None
-    names = tuple(str(name).strip()[:40] for name in who if isinstance(name, str) and name.strip())[:MAX_TARGETS]
-    if not names:
+    if any(not isinstance(name, str) or not 1 <= len(name.strip()) <= 40 for name in who):
         return None
+    names = tuple(name.strip() for name in who)
 
     kind = raw.get("type")
     if kind == LOBBY:
         to = raw.get("to")
-        return Action(LOBBY, names, to=to) if to in LOBBY_TARGETS else None
+        return Action(LOBBY, names, to=to) if isinstance(to, str) and to in LOBBY_TARGETS else None
     if kind == LANE:
         op = raw.get("op")
         lanes = raw.get("lanes")
         if isinstance(lanes, str):
             lanes = [lanes]
-        if op not in LANE_OPS or not isinstance(lanes, list):
+        if not isinstance(op, str) or op not in LANE_OPS or not isinstance(lanes, list):
             return None
-        keys = tuple(dict.fromkeys(lane for lane in lanes if lane in LANE_KEYS))
+        keys = tuple(dict.fromkeys(lane for lane in lanes if isinstance(lane, str) and lane in LANE_KEYS))
         return Action(LANE, names, op=op, lanes=keys) if keys else None
     return None
 
@@ -72,25 +72,21 @@ def resolve(
     mentions: list[discord.Member],
     candidates: list[discord.Member],
 ) -> list[discord.Member]:
-    """Ники от модели → участники сервера. Кого не узнали, того пропускаем — лучше меньше, чем не тех."""
-    found: list[discord.Member] = []
-
-    def add(member: discord.Member) -> None:
-        if member not in found:
-            found.append(member)
-
+    """Разрешает все имена однозначно. При сомнении просим уточнить весь запрос."""
+    found = []
+    pool = mentions or candidates
     for name in names:
         key = name.casefold().strip(" @")
         if key in SELF_WORDS:
-            add(author)
-            continue
-        pool = list(mentions) + [m for m in candidates if m not in mentions]
-        exact = [m for m in pool if key in {m.display_name.casefold(), m.name.casefold()}]
-        if exact:
-            add(exact[0])
-            continue
-        fuzzy = [m for m in pool if lobby_requests.matches(name, m)]
-        # Два и больше подходящих — неоднозначно, не угадываем.
-        if len(fuzzy) == 1:
-            add(fuzzy[0])
+            member = author
+        else:
+            tagged = [m for m in mentions if name in (f"<@{m.id}>", f"<@!{m.id}>")]
+            options = tagged or lobby_requests.matching_members(name, pool)
+            if len(options) != 1:
+                return []
+            member = options[0]
+        if member not in found:
+            found.append(member)
+    if mentions and {m.id for m in found} != {m.id for m in mentions}:
+        return []
     return found

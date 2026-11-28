@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import discord
 
 import config
+from lobby_requests import explicit_mentions, without_recipient_list
 
 LANE_ALIASES: dict[str, tuple[str, ...]] = {
     "top": ("топ", "top", "верх"),
@@ -35,6 +36,10 @@ MENTION = re.compile(r"<@[!&]?\d+>")
 AFTER_ROLE = re.compile(r"(?<!\w)рол[ьиея]\w*\s+(.+)", re.IGNORECASE)
 NAME_END = re.compile(r"\s+(и|для|с|у|на)\s+|[,.!?]")
 
+ROLE_FILLER = {"олег", "олеж", "олежа", "олежка", "кастомкин", "пожалуйста", "плиз", "и",
+               "у", "с", "на", "для", "в", "во", "линию", "линии"}
+
+
 # Роли с такими правами Олег не выдаёт и не снимает ни при каких условиях.
 DANGEROUS_PERMISSIONS = (
     "administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members",
@@ -50,6 +55,7 @@ class RoleRequest:
     create_name: str | None = None
     missing_name: str | None = None
     lanes_only: bool = False
+    ambiguous: bool = False
 
 
 # «Дай роль мида / лесника / саппа» — родительный падеж. Кроме «лес»: «в лесу», «из леса» — это просто речь.
@@ -123,9 +129,33 @@ def parse(message: discord.Message, bot_user: discord.abc.User) -> RoleRequest |
             else:
                 request.missing_name = name
 
-    request.targets = [member for member in message.mentions if member.id != bot_user.id and not member.bot]
-    if not request.targets and SELF.search(text):
+    tagged = explicit_mentions(message, bot_user.id, guild.members)
+    if tagged is None:
+        request.ambiguous = True
+        return request
+    request.targets = tagged
+    subject = text
+    if request.targets:
+        remaining = without_recipient_list(message.content, bot_user.id, request.targets)
+        if remaining is None:
+            request.ambiguous = True
+            return request
+        subject = MENTION.sub(" ", remaining)
+    elif SELF.search(text):
         request.targets = [message.author]
+        subject = SELF.sub(" ", text)
+    if not create:
+        # Не принимаем неизвестный ник за просьбу «себе». Чужие роли адресуют @упоминанием.
+        subject = QUOTED.sub(" ", subject)
+        for name in [r.name for r in request.roles] + [request.missing_name or ""]:
+            if name:
+                subject = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", " ", subject, flags=re.IGNORECASE)
+        subject = ALL_LANES.sub(" ", subject)
+        for word in re.findall(r"\w+", subject.casefold()):
+            if (word not in ROLE_FILLER and not _lane_keys(word) and not ROLE_WORD.fullmatch(word)
+                    and not GIVE.fullmatch(word) and not TAKE.fullmatch(word)):
+                request.ambiguous = True
+                return request
     if not request.targets and message.reference is not None:
         replied = getattr(message.reference.resolved, "author", None)
         if isinstance(replied, discord.Member) and not replied.bot:

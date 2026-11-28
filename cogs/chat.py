@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -42,10 +43,12 @@ import role_requests
 import sweat
 from llm import LLMClient, LLMUnavailable, build_providers
 from memory import Memory
-from storage import JsonStore
+from storage import JsonStore, async_transaction
 from utils import member_lanes, respond
 
 log = logging.getLogger("scrimbot.chat")
+
+DISCORD_REQUEST_ERRORS = (discord.HTTPException, aiohttp.ClientError, ConnectionError, asyncio.TimeoutError)
 
 MODE_CHATTY = "chatty"
 MODE_CALLED = "called"
@@ -128,8 +131,6 @@ PENDING_LIMIT = 5
 FOLLOWUP_WAIT = 6
 # Сколько символов кроме имени должно быть, чтобы считать сообщение не просто зовом.
 BARE_CALL_MAX = 3
-# Подряд идущие сообщения человека за это время Олег читает как один вопрос.
-QUESTION_JOIN_WINDOW = timedelta(seconds=90)
 # Нейросети временно не ответили на прямой зов — ещё одна попытка через столько секунд.
 RETRY_AFTER_FAILURE = 12
 
@@ -182,9 +183,12 @@ class ChannelState:
     last_tactic: str = ""
     burst_notice_at: float = 0.0
     busy: bool = False
-    # Зовы, пришедшие, пока Олег думал: по одному (последнему) сообщению от человека, отвечает по очереди.
+    # Каждый отдельный зов ждёт своей очереди.
     pending: deque = field(default_factory=lambda: deque(maxlen=PENDING_LIMIT))
-    answered: deque = field(default_factory=lambda: deque(maxlen=50))
+    current_id: int | None = None
+    handling: set[int] = field(default_factory=set)
+    recent_calls: deque = field(default_factory=lambda: deque(maxlen=50))
+    waiting_for_question: dict[int, asyncio.Event] = field(default_factory=dict)
     answers: deque = field(default_factory=lambda: deque(maxlen=BURST_LIMIT))
 
 
@@ -249,9 +253,35 @@ class Chat(commands.Cog):
                 log.info("Олега позвали в #%s, но там он выключен (/oleg-mode)", message.channel)
             return
 
+        state = self.state(message.channel.id)
+        if (message.id in state.handling or message.id in state.recent_calls or message.id == state.current_id
+                or any(question.id == message.id for question in state.pending)):
+            return
+        state.handling.add(message.id)
+        try:
+            await self.handle_message(message, state)
+        finally:
+            state.handling.discard(message.id)
+
+    async def handle_message(self, message: discord.Message, state: ChannelState) -> None:
         self.check_content_access(message)
+        reference = message.reference
+        if (reference and getattr(reference, "message_id", None) and reference.resolved is None
+                and reference.channel_id == message.channel.id and message.type == discord.MessageType.reply):
+            reference.resolved = getattr(reference, "cached_message", None)
+            if reference.resolved is None:
+                try:
+                    reference.resolved = await message.channel.fetch_message(reference.message_id)
+                except DISCORD_REQUEST_ERRORS:
+                    log.debug("Исходная реплика %s недоступна", reference.message_id)
+
         called = self.is_called(message)
+        waiting = state.waiting_for_question.pop(message.author.id, None) if called or reference is None else None
+        if waiting is not None:
+            waiting.set()
+            called = True
         if called:
+            state.recent_calls.append(message.id)
             # Прямые просьбы работают, даже когда Олега попросили помолчать.
             if self.is_quiet(message.channel.id) and UNQUIET_REQUEST.search(message.content):
                 await self.go_loud(message)
@@ -272,10 +302,23 @@ class Chat(commands.Cog):
                          "нет ключей нейросетей" if not self.client.enabled else "/oleg-quiet")
             return
         mode = self.mode_for(message.channel)
-        state = self.state(message.channel.id)
         state.activity.append((time.time(), message.author.id))
 
         if called:
+            # Следующее сообщение проходит обычный разбор, в том числе просьбы про роли и состав.
+            if (waiting is None and message.reference is None and is_bare_call(message.content)
+                    and len(state.waiting_for_question) < PENDING_LIMIT):
+                signal = asyncio.Event()
+                state.waiting_for_question[message.author.id] = signal
+                try:
+                    await asyncio.wait_for(signal.wait(), timeout=FOLLOWUP_WAIT)
+                    return
+                except asyncio.TimeoutError:
+                    if self.mode_for(message.channel) == MODE_OFF or self.is_quiet(message.channel.id):
+                        return
+                finally:
+                    if state.waiting_for_question.get(message.author.id) is signal:
+                        del state.waiting_for_question[message.author.id]
             await self.answer(message, called=True)
             return
         if mode != MODE_CHATTY or self.opted_out(message.author.id):
@@ -344,9 +387,8 @@ class Chat(commands.Cog):
         if me in message.mentions:
             return True
         # Ответ на сообщение Олега. У удалённого исходного сообщения автора нет — тогда это не зов.
-        reference = message.reference
-        replied_to = getattr(reference.resolved, "author", None) if reference else None
-        if replied_to is not None and replied_to.id == me.id:
+        quoted = quoted_message(message)
+        if quoted is not None and quoted.author.id == me.id:
             return True
         return bool(NAME.search(message.content))
 
@@ -402,36 +444,36 @@ class Chat(commands.Cog):
     async def answer(self, message: discord.Message, *, called: bool, queued: bool = False) -> None:
         state = self.state(message.channel.id)
         if state.busy:
-            # Пока Олег думает, зовы не теряются: встают в очередь, по одному последнему от человека.
             if called:
-                enqueue(state.pending, message)
-                log.info("Олег занят — зов от %s в #%s в очереди (%d)", message.author, message.channel, len(state.pending))
+                if len(state.pending) >= PENDING_LIMIT:
+                    try:
+                        await self.reply_or_send(message, "Очередь полная. Спроси меня ещё раз чуть позже.")
+                    except DISCORD_REQUEST_ERRORS:
+                        log.exception("Не удалось сообщить о полной очереди")
+                else:
+                    state.pending.append(message)
             return
         state.busy = True
         try:
-            current: discord.Message | None = message
-            while current is not None:
-                if called and not queued:
-                    current = await self.wait_followup(current)
-                await self.answer_once(current, called=called, queued=queued)
-                state.answered.append(current.id)
-                current = next_pending(state)
+            current = message
+            while True:
+                state.current_id = current.id
+                try:
+                    if queued and (self.mode_for(current.channel) == MODE_OFF or self.is_quiet(current.channel.id)):
+                        pass
+                    elif queued and (discord.utils.utcnow() - current.created_at).total_seconds() > PENDING_MAX_AGE:
+                        await self.reply_or_send(current, "Долго держал вопрос в очереди. Если ещё актуально, повтори?")
+                    else:
+                        await self.answer_once(current, called=called, queued=queued)
+                except DISCORD_REQUEST_ERRORS:
+                    log.exception("Не удалось отправить ответ Олега")
+                if not state.pending:
+                    break
+                current = state.pending.popleft()
                 called, queued = True, True
         finally:
+            state.current_id = None
             state.busy = False
-
-    async def wait_followup(self, message: discord.Message) -> discord.Message:
-        """«Олег» отдельным сообщением — вопрос обычно идёт следом: ждём его пару секунд."""
-        if not is_bare_call(message.content):
-            return message
-
-        def same_author(other: discord.Message) -> bool:
-            return other.author.id == message.author.id and other.channel.id == message.channel.id
-
-        try:
-            return await self.bot.wait_for("message", check=same_author, timeout=FOLLOWUP_WAIT)
-        except asyncio.TimeoutError:
-            return message
 
     async def answer_once(self, message: discord.Message, *, called: bool, queued: bool) -> None:
         """Один ответ. Очередь и флаг «думает» — в answer()."""
@@ -480,15 +522,23 @@ class Chat(commands.Cog):
             allow_skip = not called
 
             def choose(text: str) -> str | None:
+                # Обрезанный JSON мог содержать действие. Из него нельзя отправлять реплику об успехе.
+                if called and "{" in text and parse_json(text) is None:
+                    return None
                 return pick_variant(text, allow_skip=allow_skip, avoid_openings=openings)
 
             async with typing_if_possible(message.channel):
                 reply = await self.client.complete(
                     persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
-                    validate=lambda text: choose(text) is not None, economy=not called,
+                    validate=lambda text: choose(text) is not None or (called and llm_actions.parse(parse_json(text)) is not None),
+                    economy=not called,
                 )
             # Модель поняла просьбу, которую пропустил код: выполняет бот, со своими проверками прав.
-            action = llm_actions.parse(parse_json(reply.text)) if called else None
+            data = parse_json(reply.text) if called else None
+            action = llm_actions.parse(data)
+            if data and data.get("action") is not None and action is None:
+                await self.say(message, "Не поняла действие. Укажи, кого и куда, через @упоминание.")
+                return
             if action is not None and await self.run_action(message, action):
                 state.last_spoke = time.time()
                 state.answers.append(state.last_spoke)
@@ -512,6 +562,9 @@ class Chat(commands.Cog):
                 "Олег ответил в #%s: %s, приём «%s» (%s, %d токенов)",
                 message.channel, mood[0], tactic[0], reply.model, reply.tokens,
             )
+        except asyncio.TimeoutError:
+            if called:
+                await self.reply_or_send(message, "Не успел ответить. Попробуй ещё раз чуть позже.")
         except LLMUnavailable as error:
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
@@ -560,7 +613,8 @@ class Chat(commands.Cog):
         for fact in self.memory.general(message.guild.id)[-4:]:
             memories.append(f"- {fact}")
 
-        recent_text = " ".join(line for line in lines[-8:])
+        question = "\n".join(question_lines(message, self.bot.user, self.opted_out)) if called else ""
+        recent_text = " ".join([*lines[-8:], question])
         if help_mode or LOBBY_TOPIC.search(recent_text):
             lobby = self.lobby_summary(message.guild)
             if lobby:
@@ -614,7 +668,7 @@ class Chat(commands.Cog):
             section("context", "\n\n".join(facts)),
             section("memory", "\n".join(memories)) if memories else "",
             section("chat", f"Канал #{message.channel}\n" + "\n".join(lines)),
-            section("question", "\n".join(question_lines(message, history, self.bot.user))) if called else "",
+            section("question", question) if called else "",
             section("task", "\n".join(task_parts)),
         ]
         return "\n\n".join(part for part in sections if part), openings
@@ -625,11 +679,15 @@ class Chat(commands.Cog):
         Если Олег отвечает из очереди, сообщения после вопроса не берём: иначе модель отвечает на чужую реплику.
         """
         oldest = discord.utils.utcnow() - HISTORY_MAX_AGE
-        history = [
-            msg async for msg in message.channel.history(
-                limit=HISTORY_LIMIT, after=oldest, before=message, oldest_first=False,
-            )
-        ]
+        try:
+            history = [
+                msg async for msg in message.channel.history(
+                    limit=HISTORY_LIMIT, after=oldest, before=message, oldest_first=False,
+                )
+            ]
+        except DISCORD_REQUEST_ERRORS:
+            log.info("История канала %s недоступна, отвечаю на текущее сообщение", message.channel.id)
+            return [message]
         history.insert(0, message)
         history.reverse()
         return history
@@ -677,48 +735,35 @@ class Chat(commands.Cog):
 
     async def handle_lobby(self, message: discord.Message) -> bool:
         """«Олег, переведи катаза в основной состав» — меняет состав ближайшего сбора, как кнопки под постом."""
-        lobby_cog = self.bot.get_cog("Lobby")
-        if lobby_cog is None:
+        if self.bot.get_cog("Lobby") is None:
             return False
-        guild = message.guild
-        found = lobby_cog.latest_open_record(guild)
-        record = found[1] if found else {}
-        participants = lobby_cog.members_from_ids(
-            guild, (record.get("in") or []) + (record.get("sub") or []) + (record.get("out") or [])
-        )
-        request = lobby_requests.parse(message, self.bot.user, participants)
-        if request is not None and not request.targets:
-            # Кого нет в сборе, ищем среди всех — «запиши Васю в состав», когда Вася ещё не записан.
-            others = [m for m in guild.members if not m.bot and m not in participants]
-            request = lobby_requests.parse(message, self.bot.user, others)
+        request = lobby_requests.parse(message, self.bot.user, [m for m in message.guild.members if not m.bot])
         if request is None:
             return False
+        if request.ambiguous:
+            await self.say(message, "Кого именно? Укажи игрока через @упоминание.")
+            return True
         await self.move_in_lobby(message, request.targets, request.status)
         return True
 
     async def run_action(self, message: discord.Message, action: llm_actions.Action) -> bool:
-        """Действие, которое предложила модель. False — не вышло понять кого, пусть Олег просто ответит."""
+        """Выполняет предложение модели или объясняет игроку, что нужно уточнить."""
         guild = message.guild
-        mentions = [m for m in message.mentions if isinstance(m, discord.Member) and m.id != self.bot.user.id]
-        lobby_cog = self.bot.get_cog("Lobby")
-        found = lobby_cog.latest_open_record(guild) if lobby_cog else None
-        record = found[1] if found else {}
-        participants = lobby_cog.members_from_ids(
-            guild, (record.get("in") or []) + (record.get("sub") or []) + (record.get("out") or [])
-        ) if lobby_cog else []
-        others = [m for m in guild.members if not m.bot and m not in participants]
-        targets = llm_actions.resolve(action.who, message.author, mentions, participants + others)
-        targets = [t for t in targets if not t.bot]
+        candidates = [m for m in guild.members if not m.bot]
+        mentions = lobby_requests.explicit_mentions(message, self.bot.user.id, candidates)
+        targets = llm_actions.resolve(action.who, message.author, mentions, candidates) if mentions is not None else []
         if not targets:
-            return False
+            await self.say(message, "Кого именно? Укажи каждого игрока через @упоминание.")
+            return True
 
         if action.type == llm_actions.LOBBY:
             await self.move_in_lobby(message, targets, llm_actions.LOBBY_TARGETS[action.to])
             return True
         if action.type == llm_actions.LANE:
             roles = [role for key in action.lanes if (role := guild.get_role(config.LANE_BY_KEY[key].role_id))]
-            if not roles:
-                return False
+            if len(roles) != len(action.lanes):
+                await self.say(message, "Не нашла запрошенную роль линии на сервере.")
+                return True
             request = role_requests.RoleRequest(action=action.op, roles=roles, targets=targets, lanes_only=True)
             await self.say(message, await self.apply_roles(message, request))
             return True
@@ -734,7 +779,7 @@ class Chat(commands.Cog):
             await self.say(message, persona.LOBBY_NONE)
             return
         if not targets:
-            await self.say(message, persona.LOBBY_WHO)
+            await self.say(message, "Кого именно? Укажи игрока через @упоминание.")
             return
         message_id, record = found
         author = message.author
@@ -742,16 +787,32 @@ class Chat(commands.Cog):
             await self.say(message, persona.LOBBY_FORBIDDEN)
             return
 
+        # Повтор после рестарта или открытия следующего сбора узнаём по сохранённому событию.
+        if any(message.id in saved.get("chat_roster_events", []) for saved in lobby_cog.store.data.values()
+               if saved.get("guild_id") == guild.id):
+            return
+
         status = {
             lobby_requests.STATUS_IN: "in", lobby_requests.STATUS_SUB: "sub", lobby_requests.REMOVE: None,
         }[how]
         try:
-            changed, overflow, promoted = lobby_cog.apply_move(guild, record, [t.id for t in targets], status)
+            async with async_transaction(lobby_cog.store):
+                if lobby_cog.get_record(int(message_id)) is not record:
+                    raise RosterError("Этот сбор уже недоступен.")
+                changed, overflow, promoted = lobby_cog.apply_move(guild, record, [t.id for t in targets], status)
+                record.setdefault("chat_roster_events", []).append(message.id)
+                await lobby_cog.save()
         except RosterError as error:
             await self.say(message, str(error))
             return
-        await lobby_cog.save()
-        await lobby_cog.refresh_post(message_id, record)
+        except Exception:
+            log.exception("Не удалось подтвердить сохранение состава сбора %s", message_id)
+            await self.say(message, "Не удалось подтвердить сохранение. Проверь состав сбора через /roster.")
+            return
+        try:
+            await lobby_cog.refresh_post(message_id, record)
+        except Exception:
+            log.exception("Состав сохранён, но не удалось обновить пост сбора %s", message_id)
 
         names = {member.id: member.display_name for member in targets}
         parts = []
@@ -764,7 +825,7 @@ class Chat(commands.Cog):
             parts.append(persona.LOBBY_PROMOTED.format(who=" ".join(m.mention for m in promoted)))
         try:
             await message.reply(
-                " ".join(parts), mention_author=False,
+                " ".join(parts) or "Состав уже соответствует просьбе.", mention_author=False,
                 allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=promoted),
             )
         except discord.HTTPException:
@@ -779,6 +840,8 @@ class Chat(commands.Cog):
         return True
 
     async def apply_roles(self, message: discord.Message, request: role_requests.RoleRequest) -> str:
+        if request.ambiguous:
+            return "Кому именно? Укажи игрока через @упоминание."
         guild, author = message.guild, message.author
         moderator = author.guild_permissions.manage_roles
         own_lane = request.lanes_only and bool(request.targets) and all(t.id == author.id for t in request.targets)
@@ -1344,27 +1407,6 @@ def salvage_variants(text: str) -> list[str]:
     return variants
 
 
-def enqueue(pending: deque, message: discord.Message) -> None:
-    """В очередь зовов: от одного человека — только последнее сообщение (оно же продолжение вопроса)."""
-    for queued in list(pending):
-        if queued.author.id == message.author.id or queued.id == message.id:
-            pending.remove(queued)
-    pending.append(message)
-
-
-def next_pending(state: "ChannelState") -> discord.Message | None:
-    """Следующий зов из очереди: без уже отвеченных и слишком старых."""
-    while state.pending:
-        message = state.pending.popleft()
-        if message.id in state.answered:
-            continue
-        if (discord.utils.utcnow() - message.created_at).total_seconds() > PENDING_MAX_AGE:
-            log.info("Зов от %s в #%s устарел в очереди", message.author, message.channel)
-            continue
-        return message
-    return None
-
-
 def fun_line(recent: list[str] | None = None) -> str:
     """Подсказка с горсткой случайных забавных словечек — без тех, что Олежка недавно говорила."""
     said = " ".join(recent or []).casefold()
@@ -1380,21 +1422,11 @@ def is_bare_call(text: str) -> bool:
     return len(rest) <= BARE_CALL_MAX and "?" not in (text or "")
 
 
-def question_lines(message: discord.Message, history: list[discord.Message], me) -> list[str]:
-    """Что именно спросили: сообщение и идущие подряд перед ним реплики того же человека, плюс цитата,
-    если это ответ на чужое сообщение. history — сверху старые."""
-    parts = [message]
-    before = [m for m in history if m.created_at < message.created_at]
-    for previous in reversed(before):
-        if previous.author.id != message.author.id or len(parts) >= 3:
-            break
-        if parts[0].created_at - previous.created_at > QUESTION_JOIN_WINDOW:
-            break
-        parts.insert(0, previous)
-    lines = [f"{one_line(message.author.display_name)}: {describe(part)}" for part in parts]
-    reference = message.reference
-    quoted = getattr(reference, "resolved", None) if reference else None
-    if getattr(quoted, "author", None) is not None:
+def question_lines(message: discord.Message, me, opted_out) -> list[str]:
+    """Реплика, на которую отвечаем, и её явная цитата. Соседние вопросы остаются в истории."""
+    lines = [f"{one_line(message.author.display_name)}: {describe(message)}"]
+    quoted = quoted_message(message)
+    if quoted is not None and not opted_out(quoted.author.id):
         who = OWN_NAME if quoted.author.id == me.id else one_line(quoted.author.display_name)
         lines.insert(0, f"(в ответ на сообщение {who}: «{describe(quoted)}»)")
     return lines
@@ -1467,14 +1499,20 @@ def human_gap(gap: timedelta) -> str:
     return f"{hours} ч" if hours < 24 else f"{hours // 24} дн"
 
 
+def quoted_message(message: discord.Message):
+    reference = message.reference
+    if reference is None or getattr(reference, "channel_id", message.channel.id) != message.channel.id:
+        return None
+    resolved = reference.resolved
+    return resolved if getattr(resolved, "author", None) is not None else None
+
+
 def replied_author(message: discord.Message, me: discord.abc.User) -> str | None:
     """Кому отвечает сообщение — если это ответ на чужое сообщение из того же канала."""
-    reference = message.reference
-    resolved = getattr(reference, "resolved", None) if reference else None
-    author = getattr(resolved, "author", None)
-    if author is None:
+    quoted = quoted_message(message)
+    if quoted is None:
         return None
-    return OWN_NAME if author.id == me.id else one_line(author.display_name)
+    return OWN_NAME if quoted.author.id == me.id else one_line(quoted.author.display_name)
 
 
 def acceptable_reply(text: str) -> bool:

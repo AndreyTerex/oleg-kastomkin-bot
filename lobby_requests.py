@@ -29,7 +29,50 @@ TO_IN = re.compile(r"(?<!\w)в\s+(основ|состав(?!е)|игр|стар�
 FROM_LOBBY = re.compile(r"(?<!\w)из\s+(сбора|кастомк\w*|скрима|списка|лобби|состава)", re.IGNORECASE)
 SELF = re.compile(r"(?<!\w)(меня|себя|мне|себе)(?!\w)", re.IGNORECASE)
 MENTION = re.compile(r"<@[!&]?\d+>")
-WORD = re.compile(r"[\w.]+", re.IGNORECASE)
+
+# Несколько упоминаний — один список только при обычном перечислении.
+TAGGED_LIST = re.compile(r"<@!?\d+>(?:(?:\s*,\s*(?:и\s+)?|\s+(?:и\s+)?)<@!?\d+>)*", re.IGNORECASE)
+ADDRESS = re.compile(r"^\s*(?:(?:олег|олеж|олежа|олежка|кастомкин|пожалуйста|плиз)\b[\s,!:—-]*)+", re.I)
+LIST_SEPARATOR = re.compile(r"\s*,\s*(?:и\s+)?|\s+и\s+", re.I)
+LOBBY_WORD = re.compile(
+    r"(?:пожалуйста|плиз|в|во|из|на|место|основн\w*|"
+    r"запас\w*|состав\w*|сбор\w*|кастомк\w*|скрим\w*|игр(?:у|е|ы|ающих|ающие)|старт\w*|лобби|спис\w*)",
+    re.IGNORECASE,
+)
+
+
+def explicit_mentions(
+    message: discord.Message, bot_id: int, candidates: list[discord.Member],
+) -> list[discord.Member] | None:
+    """Только теги из текста. Неизвестный тег или тег другого бота требует уточнения."""
+    ids = {int(value) for value in re.findall(r"<@!?(\d+)>", getattr(message, "content", ""))} - {bot_id}
+    if not ids:
+        return []
+    cached = {m.id: m for m in candidates if m.id in ids and not m.bot}
+    targets = []
+    for mention in message.mentions:
+        if mention.id not in ids or mention.bot:
+            continue
+        member = cached.get(mention.id)
+        if member is None and isinstance(mention, discord.Member) and mention.guild == message.guild:
+            member = mention
+        if member is not None:
+            targets.append(member)
+    return targets if {m.id for m in targets} == ids else None
+
+
+def without_recipient_list(content: str, bot_id: int, members: list[discord.Member]) -> str | None:
+    """Убираем единый список адресатов. Раздельные упоминания могут относиться к разным просьбам."""
+    content = content.replace(f"<@{bot_id}>", " ").replace(f"<@!{bot_id}>", " ")
+    groups = list(TAGGED_LIST.finditer(content))
+    if len(groups) != 1:
+        return None
+    group = groups[0]
+    ids = {int(value) for value in re.findall(r"<@!?(\d+)>", group[0])}
+    if ids != {member.id for member in members}:
+        return None
+    return content[:group.start()] + " " + content[group.end():]
+
 
 TRANSLIT = str.maketrans({
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i",
@@ -48,7 +91,7 @@ VOWELS = "aeiouy"
 class LobbyRequest:
     status: str  # STATUS_IN, STATUS_SUB или REMOVE
     targets: list[discord.Member] = field(default_factory=list)
-    unknown: list[str] = field(default_factory=list)
+    ambiguous: bool = False
 
 
 def normalize(text: str) -> str:
@@ -87,6 +130,51 @@ def matches(word: str, member: discord.Member) -> bool:
     return False
 
 
+def matching_members(name: str, candidates: list[discord.Member]) -> list[discord.Member]:
+    key = name.casefold().strip(" @")
+    if not key:
+        return []
+    exact = [m for m in candidates if key in {m.display_name.casefold(), m.name.casefold(),
+                                               (getattr(m, "global_name", None) or "").casefold()}]
+    return exact or [m for m in candidates if matches(key, m)]
+
+
+def named_targets(
+    text: str, candidates: list[discord.Member], author: discord.Member, *, has_verb: bool,
+) -> tuple[list[discord.Member], bool]:
+    command = ADDRESS.sub("", text)
+    # В перечислении каждое слово на месте адресата — имя, даже если оно похоже на «Олег» или «игра».
+    # Разбираем простой порядок «переведи А и Б в запас». Для более сложного просим теги.
+    if LIST_SEPARATOR.search(command):
+        verb = VERB.match(command)
+        body = command[verb.end():].strip() if verb else command.strip()
+        destination = re.search(r"\b(?:в|во|из)\s+", body, re.I)
+        if destination is None:
+            return [], True
+        tail = body[destination.start():]
+        words = LIST_SEPARATOR.split(body[:destination.start()].strip())
+        if (len(words) < 2 or LIST_SEPARATOR.search(tail)
+                or any(not LOBBY_WORD.fullmatch(w) for w in re.findall(r"\w+", tail))
+                or any(not re.fullmatch(r"\w+(?:\.\w+)*", w) for w in words)):
+            return [], True
+    else:
+        words = [word for word in re.findall(r"\w+(?:\.\w+)*", command)
+                 if not (LOBBY_WORD.fullmatch(word) or VERB.fullmatch(word))]
+    found = []
+    unknown = False
+    for word in words:
+        options = [author] if SELF.fullmatch(word) else matching_members(word, candidates)
+        if len(options) > 1:
+            return [], True
+        if not options:
+            unknown = True
+        elif options[0] not in found:
+            found.append(options[0])
+    if unknown and (has_verb or found):
+        return [], True
+    return found, False
+
+
 def parse(
     message: discord.Message, bot_user: discord.abc.User, candidates: list[discord.Member]
 ) -> LobbyRequest | None:
@@ -110,18 +198,24 @@ def parse(
         return None
     request = LobbyRequest(status)
 
-    request.targets = [m for m in message.mentions if m.id != bot_user.id and not m.bot]
-    if not request.targets:
-        found: list[discord.Member] = []
-        for word in WORD.findall(text):
-            if normalize(word) in ("oleg", "olezh", "olezha", "kastomkin"):
-                continue
-            for member in candidates:
-                if member not in found and matches(word, member):
-                    found.append(member)
-        request.targets = found
-    if not request.targets and SELF.search(text):
-        request.targets = [message.author]
+    tagged = explicit_mentions(message, bot_user.id, candidates)
+    if tagged is None:
+        request.ambiguous = True
+        return request
+    request.targets = tagged
+    if request.targets:
+        remaining = without_recipient_list(message.content, bot_user.id, request.targets)
+        command = ADDRESS.sub("", remaining) if remaining is not None else None
+        if (command is None or LIST_SEPARATOR.search(command)
+                or any(not (LOBBY_WORD.fullmatch(word) or VERB.fullmatch(word))
+                       for word in re.findall(r"\w+", command))):
+            request.ambiguous = True
+            request.targets = []
+            return request
+    else:
+        request.targets, request.ambiguous = named_targets(text, candidates, message.author, has_verb=has_verb)
+        if request.ambiguous:
+            return request
     if not request.targets and message.reference is not None:
         replied = getattr(message.reference.resolved, "author", None)
         if isinstance(replied, discord.Member) and not replied.bot:
