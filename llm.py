@@ -37,14 +37,20 @@ ERROR_PAUSE = 60.0
 QUOTA_PAUSE = 6 * 3600.0
 
 
-def _message_text(message: dict) -> str:
-    """Текст ответа. Некоторые модели с размышлениями отдают список кусков: мысли отдельно, текст отдельно."""
-    content = message.get("content")
+def _message_text(payload: dict) -> str:
+    """Только текст ответа, без скрытых рассуждений. Прокси иногда возвращают повреждённые части."""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    message = choices[0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, list):
         content = "".join(
-            chunk.get("text", "") for chunk in content if isinstance(chunk, dict) and chunk.get("type") == "text"
+            chunk["text"] for chunk in content
+            if isinstance(chunk, dict) and chunk.get("type") == "text" and isinstance(chunk.get("text"), str)
         )
-    return (content or "").strip()
+    return content.strip() if isinstance(content, str) else ""
+
 
 # У моделей Groq рассуждения прячутся по-разному: у gpt-oss — include_reasoning,
 # у qwen — reasoning_format. Олегу они не нужны, только сам ответ.
@@ -105,7 +111,9 @@ def is_unknown_model(status: int, text: str) -> bool:
 def is_budget_pool_exhausted(text: str) -> bool:
     """AgentRouter: дневной общий пул Claude и GPT разобрали («Budget pool quota has been exhausted»).
     Модели GLM и DeepSeek при этом работают, а пул пополняют дважды в сутки."""
-    return bool(re.search(r"budget pool", text or "", re.IGNORECASE))
+    return bool(re.search(
+        r"\bbudget[ _]pool(?:[ _]quota)?(?: has been| is)?[ _]exhausted\b", text or "", re.IGNORECASE,
+    ))
 
 
 # AgentRouter выдаёт пул Claude и GPT партиями в 07:00 и 19:00 по Пекину (23:00 и 11:00 UTC).
@@ -145,6 +153,15 @@ class Provider:
     @property
     def label(self) -> str:
         return f"{self.name}:{self.model}"
+
+
+@dataclass
+class _Attempt:
+    provider: Provider
+    retries: int = 0
+    deadline: float = 0.0
+    ready_at: float = 0.0
+    overload_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -267,6 +284,14 @@ def proxy_for(provider: Provider) -> str | None:
     if provider.proxy and provider.proxy == config.VPN_PROXY_URL and not VPN_CLIENT.healthy:
         return None
     return provider.proxy
+
+
+def _vpn_unavailable(provider: Provider) -> bool:
+    if not provider.proxy or provider.proxy != config.VPN_PROXY_URL or provider.name not in config.LLM_VPN_ONLY:
+        return False
+    if provider.name == "gemini" and (VPN_CLIENT.required or VPN_CLIENT.current is not None):
+        return not VPN_CLIENT.gemini_ready
+    return VPN_CLIENT.broken
 
 
 def order_providers(providers: list[Provider], order: list[str]) -> list[Provider]:
@@ -418,35 +443,78 @@ class LLMClient:
 
         errors: list[str] = []
         waited_for_vpn = False
-        for provider in self.providers:
-            if economy and provider.scarce:
+        pending = [
+            _Attempt(provider) for provider in self.providers
+            if not (economy and provider.scarce) and (only is None or provider.name in only)
+        ]
+        loop = asyncio.get_running_loop()
+        tried_backends: set[str] = set()
+        prefer_new_backend = False
+        while pending:
+            if prefer_new_backend:
+                # При перегрузке или таймауте сначала новый провайдер, затем его соседи, затем повторы.
+                pending.sort(key=lambda item: (item.provider.name in tried_backends, item.ready_at))
+            attempt = pending.pop(0)
+            provider = attempt.provider
+            blocked = self._blocked_until.get(provider.label, 0)
+            if blocked > time.time() and blocked != attempt.overload_until:
                 continue
-            if only is not None and provider.name not in only:
-                continue
-            if self._blocked_until.get(provider.label, 0) > time.time():
-                continue
-            if provider.name in config.LLM_VPN_ONLY and provider.proxy == config.VPN_PROXY_URL and VPN_CLIENT.broken:
-                # Сильная модель только через VPN: для важного ответа ждём, пока VPN сменит сервер
-                # (один раз за запрос), и только потом отдаём ответ модели послабее.
-                if economy or waited_for_vpn or not await VPN_CLIENT.wait_healthy(min(config.LLM_VPN_WAIT, 3)):
-                    waited_for_vpn = True
+            if _vpn_unavailable(provider):
+                if economy or waited_for_vpn or not VPN_CLIENT.broken:
                     continue
                 waited_for_vpn = True
-            # Перегруженную «редкую» модель не переспрашиваем: неудачный запрос тоже съедает её суточный лимит,
-            # а следующая модель Gemini в цепочке — со своим лимитом, это и есть повтор.
-            retries = 0 if provider.scarce else config.LLM_OVERLOAD_RETRIES
+                await VPN_CLIENT.wait_healthy(min(config.LLM_VPN_WAIT, 3))
+                if _vpn_unavailable(provider):
+                    continue
+            if not attempt.deadline:
+                attempt.deadline = loop.time() + min(provider.timeout, config.LLM_PROVIDER_TIMEOUT)
+            if max(loop.time(), attempt.ready_at) >= attempt.deadline:
+                continue
+            if attempt.ready_at > loop.time():
+                await asyncio.sleep(attempt.ready_at - loop.time())
+            # Пока ждали повтор, параллельный запрос мог получить суточную квоту или отказ по ключу.
+            blocked = self._blocked_until.get(provider.label, 0)
+            if blocked > time.time() and blocked != attempt.overload_until:
+                continue
+            tried_backends.add(provider.name)
+            proxy = proxy_for(provider)
+            active_route = VPN_CLIENT.current if proxy and proxy == config.VPN_PROXY_URL else None
             try:
-                reply = await asyncio.wait_for(
-                    self._ask_with_retries(provider, system, user, temperature, validate, retries, errors),
-                    timeout=min(provider.timeout, config.LLM_PROVIDER_TIMEOUT),
+                result = await asyncio.wait_for(
+                    self._ask(provider, system, user, temperature, validate), timeout=attempt.deadline - loop.time(),
                 )
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as error:
+                if active_route is not None and VPN_CLIENT.current is active_route:
+                    if isinstance(error, getattr(aiohttp, "ConnectionTimeoutError", ())):
+                        VPN_CLIENT.report_failure(connection=True)
+                    else:
+                        # Медленная генерация сама по себе не означает, что сломан VPN.
+                        VPN_CLIENT.report_failure()
+                prefer_new_backend = True
                 self._blocked_until[provider.label] = time.time() + TIMEOUT_PAUSE
                 self._blocked_daily[provider.label] = False
                 errors.append(f"{provider.label}: долго отвечает")
                 continue
-            if reply is not None:
-                return reply
+            if isinstance(result, Reply):
+                if attempt.overload_until and self._blocked_until.get(provider.label) == attempt.overload_until:
+                    self._blocked_until.pop(provider.label)
+                    self._blocked_daily.pop(provider.label, None)
+                return result
+            if result != _OVERLOADED:
+                errors.append(result)
+                continue
+            prefer_new_backend = True
+            errors.append(f"{provider.label}: перегружен")
+            if self._blocked_until.get(provider.label, 0) != blocked:
+                continue
+            attempt.overload_until = time.time() + OVERLOAD_PAUSE
+            self._blocked_until[provider.label] = attempt.overload_until
+            self._blocked_daily[provider.label] = False
+            if not provider.scarce and attempt.retries < config.LLM_OVERLOAD_RETRIES:
+                delay = OVERLOAD_RETRY_DELAYS[min(attempt.retries, len(OVERLOAD_RETRY_DELAYS) - 1)]
+                attempt.ready_at = loop.time() + delay
+                attempt.retries += 1
+                pending.append(attempt)
         last_error = errors[-1] if errors else "нет доступных моделей"
         now = time.time()
         blocked = [p.label for p in self.providers if self._blocked_until.get(p.label, 0) > now]
@@ -458,25 +526,6 @@ class LLMClient:
             )
         raise LLMUnavailable(last_error)
 
-    async def _ask_with_retries(self, provider, system, user, temperature, validate, retries, errors) -> Reply | None:
-        """Одна модель: при перегрузке переспрашиваем с нарастающей паузой, потом она отдыхает OVERLOAD_PAUSE."""
-        for attempt in range(retries + 1):
-            result = await self._ask(provider, system, user, temperature, validate)
-            if isinstance(result, Reply):
-                return result
-            if result != _OVERLOADED:
-                errors.append(result)
-                return None
-            if attempt < retries:
-                delay = OVERLOAD_RETRY_DELAYS[min(attempt, len(OVERLOAD_RETRY_DELAYS) - 1)]
-                log.info("%s перегружен, переспрашиваю через %.0f с (%d/%d)", provider.label, delay, attempt + 1, retries)
-                await asyncio.sleep(delay)
-        self._blocked_until[provider.label] = time.time() + OVERLOAD_PAUSE
-        self._blocked_daily[provider.label] = False
-        errors.append(f"{provider.label}: перегружен")
-        log.warning("%s перегружен, пропускаем %.0f с", provider.label, OVERLOAD_PAUSE)
-        return None
-
     async def _ask(self, provider, system, user, temperature, validate) -> Reply | str:
         """Один запрос. Ответ — Reply, _OVERLOADED или текст ошибки (паузы провайдера уже выставлены)."""
         body = {
@@ -487,8 +536,10 @@ class LLMClient:
             **provider.options,
         }
         headers = {"Authorization": f"Bearer {provider.api_key}", "X-Title": "Oleg Kastomkin"}
-        proxy = proxy_for(provider)
         await self.count_request(provider.label)
+        if _vpn_unavailable(provider):
+            return f"{provider.label}: VPN недоступен"
+        proxy = proxy_for(provider)
         try:
             async with self._session.post(
                 provider.url, json=body, headers=headers, proxy=proxy,
@@ -496,6 +547,8 @@ class LLMClient:
                 # держать каждую модель по 25 секунд.
                 timeout=aiohttp.ClientTimeout(total=provider.timeout, connect=CONNECT_TIMEOUT),
             ) as response:
+                if response.status in (500, 502, 503, 504):
+                    return _OVERLOADED
                 payload = await response.json(content_type=None)
                 if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
                     # Google отдаёт ошибки списком из одного объекта.
@@ -503,11 +556,25 @@ class LLMClient:
                 if not isinstance(payload, dict):
                     # Прокси и балансировщики иногда отдают строку или список вместо объекта.
                     payload = {"error": {"message": str(payload)[:300]}}
+                if (provider.name == "agentrouter" and response.status in (402, 429)
+                        and is_budget_pool_exhausted(str(payload))):
+                    # Общий дневной пул AgentRouter пуст — ждём следующую раздачу, а не 6 часов.
+                    wait = seconds_until_agentrouter_batch()
+                    until = time.time() + wait
+                    for other in self.providers:
+                        family = other.model.rsplit("/", 1)[-1].lower()
+                        if other.name == provider.name and (other == provider or family.startswith(("claude", "gpt"))):
+                            self._blocked_until[other.label] = until
+                            self._blocked_daily[other.label] = True
+                    log.warning(
+                        "%s: дневной пул разобран, пауза до следующей раздачи (%.1f ч)", provider.label, wait / 3600,
+                    )
+                    return f"{provider.label}: дневной пул разобран"
                 if response.status == 429:
                     # Обычно ошибка лежит в error, у некоторых провайдеров — прямо в корне ответа.
                     error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
                     message = (
-                        f"{error.get('message', '')} {(error.get('metadata') or {}).get('raw', '')} "
+                        f"{error.get('message', '')} {error.get('metadata', '')} "
                         f"{error.get('details', '')}"
                     )
                     daily = bool(re.search(
@@ -528,15 +595,6 @@ class LLMClient:
                     self._blocked_until[provider.label] = time.time() + wait
                     self._blocked_daily[provider.label] = daily
                     return f"{provider.label}: лимит"
-                if response.status in (402, 429) and is_budget_pool_exhausted(str(payload)):
-                    # Общий дневной пул AgentRouter пуст — ждём следующую раздачу, а не 6 часов.
-                    wait = seconds_until_agentrouter_batch()
-                    self._blocked_until[provider.label] = time.time() + wait
-                    self._blocked_daily[provider.label] = True
-                    log.warning(
-                        "%s: дневной пул разобран, пауза до следующей раздачи (%.1f ч)", provider.label, wait / 3600,
-                    )
-                    return f"{provider.label}: дневной пул разобран"
                 if response.status >= 400 and is_out_of_credits(str(payload)):
                     # Кончился баланс (у Puter — бесплатная месячная квота): не дёргаем провайдера часами.
                     for other in self.providers:
@@ -558,7 +616,7 @@ class LLMClient:
                     )
                     return error_text
                 if is_region_block(response.status, str(payload)):
-                    if proxy:
+                    if proxy and proxy == config.VPN_PROXY_URL:
                         # Сервер VPN выходит в стране, куда нейросеть не пускает, — VPN выберет другой.
                         VPN_CLIENT.report_failure(region=True)
                     # Все модели этого провайдера недоступны из этой страны — отключаем их разом.
@@ -598,26 +656,24 @@ class LLMClient:
                         provider.label, str(payload)[:160], QUOTA_PAUSE / 3600,
                     )
                     return f"{provider.label}: нет такой модели"
-                if response.status in (500, 502, 503, 504):
-                    return _OVERLOADED  # паузы и повторы решает _ask_with_retries
                 if response.status >= 400:
                     error_text = f"{provider.label}: HTTP {response.status}"
                     log.warning("%s ответил ошибкой: %s %s", provider.label, response.status, str(payload)[:300])
                     return error_text
-        except (aiohttp.ClientError, TimeoutError, ValueError) as error:
-            if proxy == config.VPN_PROXY_URL and isinstance(error, (aiohttp.ClientConnectionError, TimeoutError)):
+        except TimeoutError:
+            raise  # Общий обработчик таймаутов переключит провайдера и перепроверит маршрут.
+        except (aiohttp.ClientError, ValueError) as error:
+            if proxy and proxy == config.VPN_PROXY_URL and isinstance(error, aiohttp.ClientConnectionError):
                 # Прокси не довёз запрос или тянул его дольше таймаута — сервер VPN сбоит: следующие модели
                 # пойдут напрямую (или подождут, если без VPN не работают), а VPN сразу перепроверит серверы.
                 VPN_CLIENT.report_failure(connection=True)
-            pause = TIMEOUT_PAUSE if isinstance(error, TimeoutError) else ERROR_PAUSE
-            self._blocked_until[provider.label] = time.time() + pause
+            self._blocked_until[provider.label] = time.time() + ERROR_PAUSE
             self._blocked_daily[provider.label] = False
             error_text = f"{provider.label}: {error!r}"
-            log.warning("Не удалось обратиться к %s: %r — пропускаем его %.0f с", provider.label, error, pause)
+            log.warning("Не удалось обратиться к %s: %r — пропускаем его %.0f с", provider.label, error, ERROR_PAUSE)
             return error_text
 
-        choices = payload.get("choices") or []
-        text = _message_text(choices[0].get("message") or {}) if choices else ""
+        text = _message_text(payload)
         if not text:
             # Бывает у моделей с рассуждениями: всё ушло в мысли. Пробуем следующего.
             error_text = f"{provider.label}: пустой ответ"
@@ -627,8 +683,9 @@ class LLMClient:
             error_text = f"{provider.label}: ответ забракован"
             log.warning("%s: ответ забракован проверкой: %.120s", provider.label, text)
             return error_text
-        tokens = (payload.get("usage") or {}).get("total_tokens", 0)
-        return Reply(text, provider.label, tokens)
+        usage = payload.get("usage")
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        return Reply(text, provider.label, tokens if isinstance(tokens, int) else 0)
 
 
 def image_message(text: str, image: bytes, mime: str) -> list:

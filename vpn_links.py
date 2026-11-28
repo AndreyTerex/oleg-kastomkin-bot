@@ -283,6 +283,8 @@ def _parse_ss(link: str) -> tuple[str, dict]:
 
 def _parse_vmess(link: str) -> tuple[str, dict]:
     data = json.loads(_b64decode(link[len("vmess://"):].split("#", 1)[0]))
+    if not isinstance(data, dict):
+        raise ValueError("ожидался JSON-объект VMess")
     tls_mode = str(data.get("tls") or "").lower()
     params = {
         "type": str(data.get("net") or "tcp"),
@@ -424,6 +426,9 @@ def _parse_json(data, skipped: Counter) -> list[Server]:
             continue
         outbounds = config.get("outbounds") or ([config] if "protocol" in config or "type" in config else [])
         remarks = str(config.get("remarks") or config.get("ps") or "")
+        if not isinstance(outbounds, list):
+            skipped["битый список outbounds"] += 1
+            continue
         for outbound in outbounds:
             if not isinstance(outbound, dict):
                 continue
@@ -436,7 +441,7 @@ def _parse_json(data, skipped: Counter) -> list[Server]:
                     server = _from_singbox(outbound)
                     if server is None and outbound.get("type") not in ("direct", "block", "dns", "selector", "urltest"):
                         skipped[f"протокол {outbound.get('type')}"] += 1
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError):
                 skipped["битый JSON-сервер"] += 1
                 continue
             if server is not None:
