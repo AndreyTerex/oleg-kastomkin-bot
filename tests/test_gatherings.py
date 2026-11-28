@@ -36,7 +36,8 @@ def setup_lobby(tmp_path, monkeypatch):
         client=bot, guild=guild, channel_id=789, message=message,
         user=NS(id=1, guild_permissions=NS(mention_everyone=False, manage_events=False)),
         app_permissions=NS(mention_everyone=True),
-        response=NS(send_message=AsyncMock(), edit_message=AsyncMock(), is_done=lambda: False),
+        response=NS(send_message=AsyncMock(), edit_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False),
+        edit_original_response=AsyncMock(),
         followup=NS(send=AsyncMock()), original_response=AsyncMock(return_value=message),
     )
     return cog, interaction
@@ -134,6 +135,26 @@ def test_buttons_capacity_duplicates_queue_leave_and_close(setup_lobby, command,
             cog.apply_move(interaction.guild, record, [3], "in")
         assert cog.latest_open_record(interaction.guild) is None
         assert JsonStore(cog.store.path).load()["456"]["closed"]
+
+    asyncio.run(run())
+
+
+def test_sign_in_acknowledged_before_save(setup_lobby, monkeypatch):
+    cog, click = setup_lobby
+
+    async def run():
+        record = await create(cog, click, "flex", None)
+        save = cog.save
+
+        async def check_ack_then_save():
+            click.response.defer.assert_awaited_once()
+            click.edit_original_response.assert_not_awaited()
+            await save()
+
+        monkeypatch.setattr(cog, "save", check_ack_then_save)
+        await lobby.LobbyView(record).sign_in.callback(click)
+        assert JsonStore(cog.store.path).load()["456"]["in"] == [click.user.id]
+        click.edit_original_response.assert_awaited_once()
 
     asyncio.run(run())
 

@@ -418,6 +418,7 @@ class LobbyView(discord.ui.View):
             await respond(interaction, "Сбор отменён.")
             return
 
+        await interaction.response.defer()
         try:
             async with transaction(cog.store):
                 if cog.get_record(interaction.message.id) is not record or record.get("closed"):
@@ -427,7 +428,7 @@ class LobbyView(discord.ui.View):
         except RosterError as error:
             await respond(interaction, str(error))
             return
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=cog.build_embed(interaction.guild, record), view=LobbyView(record)
         )
         if overflow:
