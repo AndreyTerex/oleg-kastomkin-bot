@@ -225,15 +225,21 @@ def test_queued_join_buttons_keep_capacity_and_duplicate_rules(database):
     def interaction(uid):
         return SimpleNamespace(client=SimpleNamespace(get_cog=lambda name: cog), guild=guild,
             message=SimpleNamespace(id=100), user=SimpleNamespace(id=uid),
-            response=SimpleNamespace(edit_message=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+            response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock(),
+            followup=SimpleNamespace(send=AsyncMock()))
     async def run():
         view = lobby.LobbyView(record)
         tasks = []
+        clicks = [interaction(uid) for uid in (5, 5, 6)]
         async with owner.async_lock:
-            for uid in (5, 5, 6):
-                tasks.append(asyncio.create_task(view._set_status(interaction(uid), 'in')))
+            for click in clicks:
+                tasks.append(asyncio.create_task(view._set_status(click, 'in')))
                 await asyncio.sleep(0)
+                click.response.defer.assert_awaited_once()
+                click.edit_original_response.assert_not_awaited()
         await asyncio.gather(*tasks)
+        for click in clicks:
+            click.edit_original_response.assert_awaited_once()
     asyncio.run(run())
     saved = owner.snapshot()['lobbies.json']['100']
     assert saved == record
