@@ -21,11 +21,11 @@ def test_order_providers_follows_llm_order_and_keeps_model_order():
     assert [p.model for p in ordered] == ["gpt-oss-120b", "qwen", "deepseek", "nemotron", "x"]
 
 
-def test_default_chain_starts_with_gemini_then_groq():
+def test_default_chain_starts_with_groq_then_cloudflare():
     import config
 
-    assert config.LLM_ORDER[:4] == ["agentrouter", "gemini", "puter", "openrouter"]
-    assert config.LLM_ORDER[-2:] == ["groq", "huggingface"]
+    assert config.LLM_ORDER[:3] == ["groq", "cloudflare", "openrouter"]
+    assert "vercel" not in config.LLM_ORDER
     assert config.GEMINI_MODELS[0].startswith("gemini-") and "flash" in config.GEMINI_MODELS[0]
     assert config.GROQ_MODELS[0] == "openai/gpt-oss-120b"
     assert not hasattr(config, "MISTRAL_API_KEY")
@@ -101,6 +101,69 @@ class _FakeSession:
 
 def _ok(text):
     return 200, {"choices": [{"message": {"content": text}}]}
+
+
+def test_groq_cloudflare_vercel_failover_uses_each_services_credentials(monkeypatch):
+    import asyncio
+
+    import config
+    import llm
+
+    account = "0123456789abcdef0123456789abcdef"
+    monkeypatch.setattr(config, "GROQ_API_KEY", "test-groq")
+    monkeypatch.setattr(config, "GROQ_MODELS", ["groq-test-model"])
+    monkeypatch.setattr(config, "CLOUDFLARE_ACCOUNT_ID", account, raising=False)
+    monkeypatch.setattr(config, "CLOUDFLARE_API_TOKEN", "test-cloudflare", raising=False)
+    monkeypatch.setattr(config, "AI_GATEWAY_API_KEY", "test-vercel", raising=False)
+    monkeypatch.setattr(config, "LLM_PROXY", "")
+    assert "vercel" not in [p.name for p in llm.build_providers()]
+    monkeypatch.setattr(config, "LLM_ORDER", ["groq", "cloudflare", "vercel"])
+    urls = [
+        "https://api.groq.com/openai/v1/chat/completions",
+        f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions",
+        "https://ai-gateway.vercel.sh/v1/chat/completions",
+    ]
+
+    class Session(_FakeSession):
+        def post(self, url, **kwargs):
+            i = len(self.calls)
+            assert url == urls[i]
+            assert kwargs["headers"]["Authorization"] == "Bearer " + ["test-groq", "test-cloudflare", "test-vercel"][i]
+            assert kwargs["allow_redirects"] is False
+            assert kwargs["json"]["messages"][-1] == {"role": "user", "content": "Привет"}
+            if i == 1:
+                assert kwargs["json"]["options"]["rejectIfBusy"] is True
+            return super().post(url, **kwargs)
+
+    chain = [p for p in llm.build_providers() if p.name in {"groq", "cloudflare", "vercel"}]
+    for index, name in enumerate(("groq", "cloudflare", "vercel")):
+        client = llm.LLMClient(chain)
+        client._session = Session([(429, {"error": {"message": "rate limit"}})] * index + [_ok("ответ")])
+        reply = asyncio.run(client.complete("система", "Привет"))
+        assert reply.model.split(":")[0] == name and reply.text == "ответ"
+        assert len(client._session.calls) == index + 1
+
+
+def test_backup_configuration_and_discord_message_content(monkeypatch):
+    import config
+    import llm
+    from bot import ScrimBot
+
+    monkeypatch.setattr(config, "LLM_ORDER", ["groq", "cloudflare", "vercel"])
+    for key in ("GROQ_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "HF_TOKEN", "TOKENHARBOR_API_KEY",
+                "ZAI_API_KEY", "PUTER_AUTH_TOKEN", "AGENTROUTER_API_KEY"):
+        monkeypatch.setattr(config, key, "")
+    for account, token, vercel, expected in [
+        ("", "", "", []), ("", "cf", "", []), ("ab" * 16, "", "", []),
+        ("../wrong", "cf", "", []), ("ab" * 16, "cf", "", ["cloudflare"]), ("", "", "vg", ["vercel"]),
+        ("ab" * 16, "cf", "cfut_test", ["cloudflare"]), ("ab" * 16, "same", "same", []),
+        ("", "", "cfat_test", []), ("", "", "cfk_test", []),
+    ]:
+        monkeypatch.setattr(config, "CLOUDFLARE_ACCOUNT_ID", account, raising=False)
+        monkeypatch.setattr(config, "CLOUDFLARE_API_TOKEN", token, raising=False)
+        monkeypatch.setattr(config, "AI_GATEWAY_API_KEY", vercel, raising=False)
+        assert [p.name for p in llm.build_providers()] == expected
+        assert ScrimBot().intents.message_content == bool(expected)
 
 
 class _RouteSession:
@@ -490,7 +553,7 @@ def test_puter_joins_the_chain_only_with_a_token(monkeypatch):
     puter = [n for n in names if n.startswith("puter:")]
     assert puter[0] == "puter:x-ai/grok-4.1-fast"
     assert names.index(puter[0]) > max(i for i, n in enumerate(names) if n.startswith("gemini:"))
-    assert names.index(puter[-1]) < min(i for i, n in enumerate(names) if n.startswith("groq:"))
+    assert names[0].startswith("groq:")
 
 
 def test_out_of_credits_pauses_the_whole_provider(monkeypatch):
@@ -512,14 +575,14 @@ def test_out_of_credits_pauses_the_whole_provider(monkeypatch):
 
 
 
-def test_zai_comes_before_groq(monkeypatch):
+def test_groq_precedes_zai(monkeypatch):
     import config
     import llm
 
     for key in ("GEMINI_API_KEY", "ZAI_API_KEY", "GROQ_API_KEY"):
         monkeypatch.setattr(config, key, "k")
     names = [p.label for p in llm.build_providers()]
-    assert names.index("zai:glm-4.7-flash") < min(i for i, n in enumerate(names) if n.startswith("groq:"))
+    assert names.index("zai:glm-4.7-flash") > max(i for i, n in enumerate(names) if n.startswith("groq:"))
 
 
 
@@ -632,7 +695,7 @@ def test_slow_provider_leaves_time_for_fallback(monkeypatch):
     asyncio.run(run())
 
 
-def test_agentrouter_joins_the_chain_first_only_with_a_key(monkeypatch):
+def test_agentrouter_joins_the_chain_only_with_a_key(monkeypatch):
     import config
     import llm
 
@@ -641,7 +704,8 @@ def test_agentrouter_joins_the_chain_first_only_with_a_key(monkeypatch):
     assert not [p for p in llm.build_providers() if p.name == "agentrouter"]
     monkeypatch.setattr(config, "AGENTROUTER_API_KEY", "a")
     chain = llm.build_providers()
-    assert chain[0].name == "agentrouter" and chain[0].url == llm.AGENTROUTER_URL
+    assert chain[0].name == "gemini"
+    assert all(p.url == llm.AGENTROUTER_URL for p in chain if p.name == "agentrouter")
     assert [p.model for p in chain if p.name == "agentrouter"] == config.AGENTROUTER_MODELS
 
 

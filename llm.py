@@ -266,6 +266,28 @@ def build_providers() -> list[Provider]:
             options=options,
             max_tokens_field="max_completion_tokens",
         ))
+    cloudflare_token = config.CLOUDFLARE_API_TOKEN
+    gateway_key = config.AI_GATEWAY_API_KEY
+    # Если один ключ указан для двух сервисов, нельзя определить, кому он принадлежит.
+    distinct_credentials = cloudflare_token != gateway_key
+    if cloudflare_token and distinct_credentials and re.fullmatch(r"[a-fA-F0-9]{32}", config.CLOUDFLARE_ACCOUNT_ID):
+        providers.append(Provider(
+            name="cloudflare",
+            url=f"https://api.cloudflare.com/client/v4/accounts/{config.CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions",
+            api_key=cloudflare_token,
+            model=config.CLOUDFLARE_MODEL,
+            max_tokens_field="max_completion_tokens",
+            options={"options": {"rejectIfBusy": True}},
+        ))
+    # Cloudflare и Vercel оба называют свой сервис AI Gateway. Токен Cloudflare остаётся у Cloudflare.
+    if ("vercel" in config.LLM_ORDER and gateway_key and distinct_credentials
+            and not gateway_key.startswith(("cfut_", "cfat_", "cfk_"))):
+        providers.append(Provider(
+            name="vercel",
+            url="https://ai-gateway.vercel.sh/v1/chat/completions",
+            api_key=gateway_key,
+            model=config.VERCEL_MODEL,
+        ))
     if config.LLM_PROXY:
         providers = [
             replace(provider, proxy=config.LLM_PROXY)
