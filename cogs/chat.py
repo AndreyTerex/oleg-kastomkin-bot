@@ -207,10 +207,12 @@ class Chat(commands.Cog):
         self.store.load()
         self.usage.load()
         self.memory.load()
+        if "vercel" in config.LLM_ORDER and config.AI_GATEWAY_API_KEY and not any(p.name == "vercel" for p in self.client.providers):
+            log.warning("Vercel пропущен: проверьте, что AI_GATEWAY_API_KEY выдан Vercel и отличается от токена Cloudflare.")
         if self.client.enabled:
             log.info("Олег болтает через: %s", ", ".join(p.label for p in self.client.providers))
         else:
-            log.info("Ключей OpenRouter и Groq нет — Олег в чате молчит, остальной бот работает")
+            log.info("Провайдеры чата не настроены. Команды и кнопки Олега доступны.")
 
     async def cog_unload(self) -> None:
         await self.client.close()

@@ -16,6 +16,7 @@ import champions
 import config
 import datasync
 import local_mirror
+from llm import build_providers
 import portraits
 from sync import Sync
 from storage import recover_transactions, configure_shared
@@ -57,11 +58,8 @@ class ScrimBot(commands.Bot):
         # Members — чтобы видеть роли участников, Voice States — чтобы читать состав каналов.
         intents.members = True
         intents.voice_states = True
-        # Чтение чата нужно только болтовне Олега; без ключа Groq привилегированный интент не запрашиваем.
-        intents.message_content = bool(
-            config.GEMINI_API_KEY or config.GROQ_API_KEY or config.OPENROUTER_API_KEY or config.HF_TOKEN
-            or config.TOKENHARBOR_API_KEY or config.PUTER_AUTH_TOKEN or config.ZAI_API_KEY or config.AGENTROUTER_API_KEY
-        )
+        # Чтение сообщений нужно, когда настроен хотя бы один провайдер чата.
+        intents.message_content = bool(build_providers())
         super().__init__(
             command_prefix=commands.when_mentioned,
             intents=intents,
@@ -480,7 +478,7 @@ def main() -> None:
     except discord.PrivilegedIntentsRequired:
         log.critical(
             "В Developer Portal → Bot включите привилегированные интенты Server Members Intent "
-            "и Message Content Intent (второй нужен болтовне Олега, если задан GROQ_API_KEY)."
+            "и Message Content Intent (второй нужен, когда настроен провайдер чата)."
         )
         sys.exit(1)
     except Exception as error:

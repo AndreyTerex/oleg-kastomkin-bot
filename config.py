@@ -34,8 +34,7 @@ TOKEN: str = os.getenv("DISCORD_TOKEN", "").strip()
 # Без него — глобально, но обновление у клиентов занимает до часа.
 GUILD_ID: int = _env_int("GUILD_ID")
 
-# Бесплатный ключ Groq для болтовни Олега в чате. Без него Олег в чате молчит,
-# остальной бот работает как обычно.
+# Groq — первый провайдер чата по умолчанию.
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
 # Модели по порядку: если у первой кончился лимит, отвечает следующая.
 GROQ_MODELS: list[str] = [
@@ -44,8 +43,13 @@ GROQ_MODELS: list[str] = [
     if model.strip()
 ]
 
-# Бесплатный ключ OpenRouter: модели поумнее, но около 50 запросов в день.
-# Отвечают первыми, после лимита Олег переключается на Groq.
+CLOUDFLARE_ACCOUNT_ID: str = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN: str = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+CLOUDFLARE_MODEL: str = os.getenv("CLOUDFLARE_MODEL", "").strip() or "@cf/zai-org/glm-4.7-flash"
+AI_GATEWAY_API_KEY: str = os.getenv("AI_GATEWAY_API_KEY", "").strip()
+VERCEL_MODEL: str = os.getenv("VERCEL_MODEL", "").strip() or "nvidia/nemotron-3.5-lightning-free"
+
+# Бесплатный ключ OpenRouter для моделей из OPENROUTER_MODELS.
 OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODELS: list[str] = [
     model.strip()
@@ -54,7 +58,6 @@ OPENROUTER_MODELS: list[str] = [
 ]
 
 # Ключ TokenHarbor: бесплатные модели DeepSeek с недельным лимитом, никогда не списывают деньги.
-# В тестах самые смешные и быстрые — поэтому первые в цепочке.
 TOKENHARBOR_API_KEY: str = os.getenv("TOKENHARBOR_API_KEY", "").strip()
 TOKENHARBOR_MODELS: list[str] = [
     model.strip()
@@ -187,14 +190,11 @@ VPN_FOR_DISCORD: bool = os.getenv("VPN_FOR_DISCORD", "0").strip().lower() not in
 VPN_FOR_DATABASE: bool = os.getenv("VPN_FOR_DATABASE", "1").strip().lower() not in ("0", "false", "no", "off", "нет")
 VPN_DB_PORT: int = _env_int("VPN_DB_PORT", VPN_PORT - 1)
 
-# Порядок провайдеров: первым отвечает первый, после его лимита — следующий. Первым — AgentRouter (платный
-# баланс, если задан ключ), за ним Gemini (самые сильные бесплатные модели), Puter и Z.ai (если заданы ключи),
-# TokenHarbor и OpenRouter. Groq отвечает быстро, но слабее — он почти в самом конце, только когда остальные
-# на лимите.
+# Провайдеры без настроенных ключей пропускаются.
 LLM_ORDER: list[str] = [
     name.strip().lower()
     for name in os.getenv(
-        "LLM_ORDER", "agentrouter,gemini,puter,openrouter,tokenharbor,zai,groq,huggingface"
+        "LLM_ORDER", "groq,cloudflare,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter"
     ).split(",")
     if name.strip()
 ]
