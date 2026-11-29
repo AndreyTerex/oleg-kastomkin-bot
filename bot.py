@@ -75,13 +75,17 @@ class ScrimBot(commands.Bot):
         self.database_watch: asyncio.Task | None = None
         # Постоянный ID этого бота в базе (shared_state.local_instance_id).
         self.shared_instance: str | None = None
+        self.shared_other_owner = False
 
     async def login(self, token: str) -> None:
-        # VPN поднимаем до входа в Discord: через него ходят и Discord, и нейросети.
-        await VPN_CLIENT.start()
-        if config.VPN_FOR_DISCORD and VPN_CLIENT.ready:
-            self.http.proxy = config.VPN_PROXY_URL
-            log.info("Discord подключается через VPN")
+        # Начальный поиск мешает входу только когда Discord явно настроен через VPN.
+        if config.VPN_FOR_DISCORD:
+            await VPN_CLIENT.start()
+            if VPN_CLIENT.ready:
+                self.http.proxy = config.VPN_PROXY_URL
+                log.info("Discord подключается через VPN")
+        else:
+            await VPN_CLIENT.start(background=True)
         await super().login(token)
 
     async def acquire_shared(self, SharedState, SharedStateError, bounded_call):
@@ -97,20 +101,31 @@ class ScrimBot(commands.Bot):
         unreachable_since: float | None = None
         offline_refused_logged: float | None = None  # monotonic() считает от загрузки системы — не 0
         while True:
+            connection_done = threading.Event()
             try:
                 tunnel = VPN_CLIENT.database_port()
                 instance = self.shared_instance
+                def connect():
+                    try:
+                        return SharedState(config.DATABASE_URL, config.SHARED_STATE_KEY, config.DATA_DIR,
+                                           datasync.SYNC_FILES, tunnel_port=tunnel, instance_id=instance)
+                    finally:
+                        connection_done.set()
                 backend = await bounded_call(
-                    lambda: SharedState(config.DATABASE_URL, config.SHARED_STATE_KEY, config.DATA_DIR,
-                                        datasync.SYNC_FILES, tunnel_port=tunnel, instance_id=instance),
+                    connect,
                     discard=lambda late: late.close(),
                 )
             except SharedStateDeadline:
-                # Зависший поток не прервать, а новые попытки копили бы их — дальше без базы или с чистого листа.
-                if await self.offline_allowed():
+                allowed, reason = await self.offline_allowed(explain=True)
+                if allowed:
                     log.error("Подключение к общей базе зависло — работаю без неё")
                     return None
-                raise
+                log.warning("Подключение к общей базе зависло. Жду базу: %s.", reason)
+                # Не запускать второй поток подключения, пока первый ещё внутри libpq.
+                await asyncio.sleep(SHARED_RETRY_SECONDS)
+                while not connection_done.is_set():
+                    await asyncio.sleep(SHARED_RETRY_SECONDS)
+                continue
             except SharedStateError as error:
                 now = time.monotonic()
                 unreachable_since = unreachable_since if unreachable_since is not None else now
@@ -139,18 +154,27 @@ class ScrimBot(commands.Bot):
                         if waited:
                             log.info("Общая база освободилась после %d с ожидания", waited)
                         return backend
-                    holder = await backend.arun("lock_holder")
+                    # Отказ в праве записи уже подтверждён, даже если запрос имени владельца зависнет.
+                    self.shared_other_owner = True
+                    await self.note_other_owner()
+                    try:
+                        holder = await backend.arun("lock_holder")
+                    except SharedStateError:
+                        holder = "имя владельца недоступно"
                 except SharedStateDeadline:
                     await backend.aclose()
-                    if await self.offline_allowed():
+                    allowed, reason = await self.offline_allowed(explain=True)
+                    if allowed:
                         log.error("Общая база перестала отвечать посреди подключения — работаю без неё")
                         return None
-                    raise
+                    log.warning("Общая база: истёк срок получения права записи. Жду базу: %s.", reason)
+                    await asyncio.sleep(SHARED_RETRY_SECONDS)
+                    continue
                 except SharedStateError as error:
-                    holder = f"не удалось проверить ({error})"
-                else:
-                    # Базой владеет другой экземпляр: этот — резервный и без базы запускаться не должен.
-                    await self.note_other_owner()
+                    await backend.aclose()
+                    log.warning("Общая база: не удалось проверить право записи (%s). Жду базу.", error)
+                    await asyncio.sleep(SHARED_RETRY_SECONDS)
+                    continue
                 message = (
                     f"Общей базой владеет другой экземпляр бота: {holder}. Жду в резерве, проверяю раз в "
                     f"{SHARED_RETRY_SECONDS} с. Если второго бота нет — это оборванное подключение, "
@@ -164,6 +188,9 @@ class ScrimBot(commands.Bot):
             waited += SHARED_RETRY_SECONDS
 
     async def offline_allowed(self, explain: bool = False):
+        if self.shared_other_owner:
+            reason = "последним базой владел другой экземпляр бота — он может работать и сейчас"
+            return (False, reason) if explain else False
         try:
             allowed, reason = await asyncio.to_thread(local_mirror.may_run_offline, config.DATA_DIR,
                                                       config.SHARED_STATE_KEY)
@@ -193,11 +220,38 @@ class ScrimBot(commands.Bot):
             self.shared_instance = await asyncio.to_thread(local_instance_id, config.DATA_DIR)
         except OSError:
             self.shared_instance = None  # без постоянного ID: свою оборванную сессию прошлого запуска подождём
-        backend = await self.acquire_shared(SharedState, SharedStateError, bounded_call)
-        if backend is None:
-            return False
+        while True:
+            backend = await self.acquire_shared(SharedState, SharedStateError, bounded_call)
+            if backend is None:
+                return False
+            try:
+                await backend.arun("require_initialized")
+            except SharedStateDeadline:
+                await backend.aclose()
+                allowed, reason = await self.offline_allowed(explain=True)
+                if allowed:
+                    log.warning("Общая база: право записи получено, но чтение состояния зависло. "
+                                "Запускаюсь с локальной копией.")
+                    return False
+                log.warning("Общая база: право записи получено, но чтение состояния зависло. "
+                            "Жду базу: %s.", reason)
+                await asyncio.sleep(SHARED_RETRY_SECONDS)
+            except SharedStateError as error:
+                await backend.aclose()
+                allowed, reason = await self.offline_allowed(explain=True)
+                if allowed:
+                    log.warning("Общая база: право записи получено, но состояние не прочитано (%s). "
+                                "Запускаюсь с локальной копией.", error)
+                    return False
+                log.error("Общая база: право записи получено, но состояние не прочитано (%s). "
+                          "Локальный запуск запрещён: %s.", error, reason)
+                raise
+            except BaseException:
+                await backend.aclose()
+                raise
+            else:
+                break
         try:
-            await backend.arun("require_initialized")
             # Перенос сделанного без базы и свежая локальная копия; может записывать в базу — даём запас.
             message = await bounded_call(backend.reconcile_offline, timeout=OPERATION_TIMEOUT * 3,
                                          invalidate=backend.invalidate)
@@ -219,6 +273,7 @@ class ScrimBot(commands.Bot):
             self.restart_requested = True
             loop.call_soon_threadsafe(lambda: asyncio.create_task(self.close()))
         backend.on_failure = failed
+        self.shared_other_owner = False
         log.info("Общая база: экземпляр oleg:%s получил право записи", backend.instance_id)
         backend.runtime = True
         self.shared_state = backend
@@ -383,7 +438,7 @@ def restart_delay(uptime: float) -> int:
 def database_hint() -> str:
     """Почему база может не отвечать и что сделать — для лога. Частая причина: бот в России без VPN, соединение
     с облачной базой открывается, а чтение данных подвисает."""
-    if not (config.VPN_SUBSCRIPTION or config.VPN_URL) and VPN_CLIENT.current is None:
+    if not VPN_CLIENT.subscription and VPN_CLIENT.current is None:
         return ("Бот ходит обычным интернетом компьютера, а из России облачная база часто отвечает только через "
                 "VPN. Включите VPN на компьютере (v2rayN, Hiddify, Clash, NekoRay…) — бот сам найдёт его "
                 "(если не находит — в VPN-клиенте включите «Разрешить подключения из локальной сети»), "

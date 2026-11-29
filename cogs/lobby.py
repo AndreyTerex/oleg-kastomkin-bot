@@ -1593,7 +1593,7 @@ class RosterEditView(discord.ui.View):
                 ephemeral=True,
             )
         if promoted:
-            await self.cog.announce_promoted(self.lobby_message.channel, promoted)
+            await self.cog.announce_promoted(interaction.followup, promoted)
 
     @discord.ui.button(label="Убрать из сбора", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
     async def remove_players(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

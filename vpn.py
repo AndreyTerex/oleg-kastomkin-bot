@@ -37,6 +37,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
@@ -61,6 +62,8 @@ TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 # Так подписку отдают списком ключей: многие сервисы для «незнакомых» клиентов отвечают YAML для Clash.
 SUBSCRIPTION_USER_AGENT = "v2rayN/7.0"
 SUBSCRIPTION_REFRESH = 6 * 3600
+SUBSCRIPTION_RETRY = 300
+MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024
 # Упавший сервер не перепроверяем столько секунд (если есть другие рабочие).
 BLACKLIST_TTL = 2 * 3600
 # Сколько серверов проверяет один временный Xray (по порту на сервер).
@@ -124,6 +127,8 @@ class ProbeResult:
     fragment: bool = False
     # Gemini через этот сервер ответил «страна не поддерживается» — сервер не годится.
     gemini_blocked: bool = False
+    api_reachable: bool = True
+    preferred_api_reachable: bool = False
 
     def usable(self, excluded: set[str]) -> bool:
         return self.ok and bool(self.country) and self.country not in excluded and not self.gemini_blocked
@@ -162,9 +167,11 @@ def choose(
     candidates = [result for result in results.values() if result.usable(excluded)]
     if not candidates:
         return None
+    candidates = [result for result in candidates if result.api_reachable] or candidates
+    candidates = [result for result in candidates if result.preferred_api_reachable] or candidates
     best = min(candidates, key=lambda result: result.latency_ms or float("inf"))
     kept = results.get(current) if current else None
-    if kept is not None and kept.usable(excluded):
+    if kept in candidates:
         new, old = best.latency_ms or 0, kept.latency_ms or 0
         if best.fingerprint != kept.fingerprint and new <= old * (1 - threshold) and old - new >= min_gain_ms:
             return best
@@ -313,6 +320,7 @@ def main_config(server: Server, fragment: bool, port: int, db: tuple[str, int] |
                 db_port: int | None = None) -> dict:
     """Основной Xray: 127.0.0.1:port → один выбранный сервер (при необходимости через фрагментацию).
     С db — ещё и туннель к общей базе через тот же сервер."""
+    fragment = fragment and server.supports_fragment
     outbounds = [_outbound(server, PROXY_TAG, fragment), {"tag": "direct", "protocol": "freedom"}]
     if fragment:
         outbounds.append(copy.deepcopy(FRAGMENT_OUTBOUND))
@@ -344,6 +352,7 @@ def direct_config(port: int, db: tuple[str, int] | None = None, db_port: int | N
 def probe_config(entries: list[tuple[Server, bool]], base_port: int) -> dict:
     """Временный Xray для проверки: порт base_port+i ведёт строго в сервер i."""
     inbounds, outbounds, rules = [], [], []
+    entries = [(server, fragment and server.supports_fragment) for server, fragment in entries]
     for index, (server, fragment) in enumerate(entries):
         inbounds.append({
             "tag": f"in-{index}", "listen": "127.0.0.1", "port": base_port + index, "protocol": "http", "settings": {},
@@ -415,17 +424,51 @@ async def _stop(process: asyncio.subprocess.Process | None) -> None:
 # --- сам VPN ------------------------------------------------------------------------
 
 
+async def _fetch_subscription(name: str, url: str) -> str | None:
+    # У крупных подписок длинные заголовки с описанием профиля. Лимит относится
+    # только к клиенту подписки. Ссылка и заголовки не попадают в журнал.
+    try:
+        async with asyncio.timeout(25), aiohttp.ClientSession(max_field_size=65536, max_line_size=65536) as session:
+            for _ in range(6):
+                if urlsplit(url).scheme.lower() != "https":
+                    log.warning("VPN: %s требует HTTPS", name)
+                    return None
+                async with session.get(url, headers={"User-Agent": SUBSCRIPTION_USER_AGENT},
+                                       allow_redirects=False) as response:
+                    if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                        url = urljoin(url, response.headers["Location"])
+                        continue
+                    if response.status != 200:
+                        log.warning("VPN: %s — HTTP %d", name, response.status)
+                        return None
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > MAX_SUBSCRIPTION_BYTES:
+                            log.warning("VPN: %s превышает лимит размера ответа", name)
+                            return None
+                    return body.decode(response.charset or "utf-8")
+            log.warning("VPN: %s — слишком много перенаправлений", name)
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError, LookupError) as error:
+        log.warning("VPN: %s не скачалась (%s)", name, type(error).__name__)
+    return None
+
+
 class VPN:
     def __init__(self) -> None:
         self.state = VpnState(Path(config.DATA_DIR) / "vpn.json")
         self.servers: dict[str, Server] = {}
-        self.fetched_at = 0.0
+        self.source_servers: dict[str, list[Server]] = {}
+        self.source_due: dict[str, float] = {}
         self.process: asyncio.subprocess.Process | None = None
         self.config_path: Path | None = None
         self.current: ProbeResult | None = None
         self.last_summary: dict | None = None
         self.invalid: set[str] = set()
         self.task: asyncio.Task | None = None
+        self.startup_task: asyncio.Task | None = None
+        self.source_task: asyncio.Task | None = None
+        self.first_source = asyncio.Event()
         self.wakeup = asyncio.Event()
         self.lock = asyncio.Lock()
         self.last_failure_report = 0.0
@@ -443,11 +486,11 @@ class VPN:
 
     @property
     def enabled(self) -> bool:
-        return bool(config.VPN_SUBSCRIPTION or config.VPN_URL or config.PC_PROXY_ENABLED)
+        return self.subscription or config.PC_PROXY_ENABLED
 
     @property
     def subscription(self) -> bool:
-        return bool(config.VPN_SUBSCRIPTION or config.VPN_URL)
+        return bool(config.VPN_SUBSCRIPTION or config.VPN_SUBSCRIPTION_NATIVE or config.VPN_URL)
 
     @property
     def required(self) -> bool:
@@ -461,7 +504,7 @@ class VPN:
 
     # --- запуск и остановка
 
-    async def start(self) -> None:
+    async def start(self, *, background: bool = False) -> None:
         if not self.enabled or self.started:
             return
         if shutil.which(config.XRAY_BIN) is None:
@@ -475,7 +518,32 @@ class VPN:
             return
         self.state.load()
         self.started = True
-        await self.refresh_servers(force=True)
+        if background:
+            self.startup_task = asyncio.create_task(self._start_routes_in_background())
+        else:
+            await self._start_routes()
+
+    async def _start_routes_in_background(self) -> None:
+        try:
+            await self._start_routes()
+        except Exception:
+            log.exception("VPN: начальная настройка не удалась, повторю проверку в фоне")
+            self.task = asyncio.create_task(self._loop(first_delay=60))
+
+    async def _start_routes(self) -> None:
+        if config.VPN_SUBSCRIPTION and config.VPN_SUBSCRIPTION_NATIVE:
+            self.source_task = asyncio.create_task(self.refresh_servers(force=True))
+            available = asyncio.create_task(self.first_source.wait())
+            try:
+                await asyncio.wait((self.source_task, available), return_when=asyncio.FIRST_COMPLETED)
+                if self.source_task.done():
+                    self.source_task.result()
+            finally:
+                available.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await available
+        else:
+            await self.refresh_servers(force=True)
         saved = self.state.selected
         if saved and saved.get("fingerprint") in self.servers:
             # Сразу поднимаем прошлый выбор — полная проверка пойдёт в фоне.
@@ -498,6 +566,9 @@ class VPN:
         if self.current is None:
             # Порт нужен сразу (через него ходят Discord и нейросети), сервер подберётся в фоне.
             await self.activate_direct(quiet=True)
+            # В vpn.json может остаться недавняя пустая проверка предыдущего
+            # запуска. Свежая непустая подписка должна проверяться сразу.
+            self.need_full = bool(self.servers)
         self.task = asyncio.create_task(self._loop(first_delay=90 if self.current else 0))
 
     async def _saved_alive(self) -> bool:
@@ -508,55 +579,61 @@ class VPN:
             return False
 
     async def close(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
+        for task in (self.startup_task, self.task, self.source_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         process, self.process = self.process, None
         await _stop(process)
 
     # --- подписка
 
     async def refresh_servers(self, force: bool = False) -> None:
-        # VPN этого компьютера ищем каждый раз (его включают и выключают), подписку качаем раз в 6 часов.
         await self.refresh_pc_proxies()
-        if not self.subscription:
+        sources = {
+            "VPN_SUBSCRIPTION": config.VPN_SUBSCRIPTION,
+            "VPN_SUBSCRIPTION_NATIVE": config.VPN_SUBSCRIPTION_NATIVE,
+            "VPN_URL": config.VPN_URL,
+        }
+        now = time.monotonic()
+        due = {name: value for name, value in sources.items()
+               if value and (force or now >= self.source_due.get(name, 0))}
+        if not due:
             return
-        subscribed = {fp: server for fp, server in self.servers.items() if not fp.startswith(PC_PREFIX)}
-        if not force and time.time() - self.fetched_at < SUBSCRIPTION_REFRESH and subscribed:
-            return
-        texts = []
-        if config.VPN_URL:
-            texts.append(config.VPN_URL.replace(",", "\n"))
-        if config.VPN_SUBSCRIPTION:
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
-                    async with session.get(
-                        config.VPN_SUBSCRIPTION, headers={"User-Agent": SUBSCRIPTION_USER_AGENT}
-                    ) as response:
-                        if response.status >= 400:
-                            log.warning("VPN: подписка не скачалась — HTTP %s", response.status)
-                        else:
-                            texts.append(await response.text())
-            except (aiohttp.ClientError, TimeoutError, OSError) as error:
-                # Ссылку не выводим: в ней обычно секретный токен.
-                log.warning("VPN: подписка не скачалась (%s)", type(error).__name__)
-        servers, skipped = [], {}
-        for text in texts:
-            found, reasons = parse_subscription(text)
-            servers += found
-            for reason, count in reasons.items():
-                skipped[reason] = skipped.get(reason, 0) + count
-        if not servers and subscribed:
-            log.warning("VPN: подписка пустая или не скачалась — остаюсь на прежнем списке серверов")
-            return
-        kept, dropped = usable(servers, config.VPN_FILTER)
-        for reason, count in dropped.items():
-            skipped[reason] = skipped.get(reason, 0) + count
-        pc = {fp: server for fp, server in self.servers.items() if fp.startswith(PC_PREFIX)}
-        self.servers = {server.fingerprint: server for server in kept} | pc
-        self.fetched_at = time.time()
-        details = ", ".join(f"{reason}: {count}" for reason, count in skipped.items())
-        log.info("VPN: в подписке серверов %d, к проверке %d%s", len(servers), len(kept),
-                 f" (пропущено — {details})" if details else "")
+
+        async def update(name: str, value: str) -> None:
+            self.source_due[name] = time.monotonic() + SUBSCRIPTION_RETRY
+            text = value.replace(",", "\n") if name == "VPN_URL" else await _fetch_subscription(name, value)
+            # Сохраняем последний пригодный список только этого источника при сбое.
+            self.source_due[name] = time.monotonic() + SUBSCRIPTION_RETRY
+            if text is not None:
+                try:
+                    servers, skipped = parse_subscription(text)
+                    kept, dropped = usable(servers)
+                except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+                    log.warning("VPN: %s — ошибка разбора (%s)", name, type(error).__name__)
+                else:
+                    # Названия протоколов и причины в skipped могут содержать текст от сервера.
+                    log.info("VPN: %s — распознано %d, к проверке %d, пропущено при разборе %d, "
+                             "служебных и дублей %d", name, len(servers), len(kept),
+                             sum(skipped.values()), sum(dropped.values()))
+                    if kept:
+                        self.source_servers[name] = kept
+                        self.source_due[name] = time.monotonic() + SUBSCRIPTION_REFRESH
+                        pc = {fp: s for fp, s in self.servers.items() if fp.startswith(PC_PREFIX)}
+                        combined = {s.fingerprint: s for source in sources for s in self.source_servers.get(source, ())}
+                        added = bool(combined.keys() - self.servers.keys())
+                        self.servers = combined | pc
+                        if added and self.task and self.current is None:
+                            self.need_full = True
+                            self.wakeup.set()
+                        self.first_source.set()
+                        return
+            log.warning("VPN: %s — пригодный список не получен, сохранено %d, повтор через %d с",
+                        name, len(self.source_servers.get(name, ())), SUBSCRIPTION_RETRY)
+
+        await asyncio.gather(*(update(name, value) for name, value in due.items()))
 
     async def refresh_pc_proxies(self) -> bool:
         """Найти прокси VPN-клиента компьютера. True — набор найденных изменился."""
@@ -599,10 +676,36 @@ class VPN:
                 result.latency_ms = (time.monotonic() - started) * 1000
                 async with session.get(TRACE_URL, proxy=proxy) as response:
                     result.country = parse_trace(await response.text())
-                result.ok = True
+                result.ok = bool(result.country)
+                if result.ok:
+                    result.api_reachable, result.preferred_api_reachable = await self._provider_api_reachable(session, proxy)
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
                 pass
         return result
+
+    async def _provider_api_reachable(self, session: aiohttp.ClientSession, proxy: str) -> tuple[bool, bool]:
+        # Импорт здесь: llm строит ту же цепочку API и использует VPN_CLIENT.
+        from llm import build_providers, is_region_block
+
+        providers = [p for p in build_providers() if p.proxy == config.VPN_PROXY_URL and p.proxy]
+        targets = {p.url for p in providers}
+        if not targets:
+            return True, False
+        preferred = {p.url for p in providers if p.name in config.LLM_VPN_ONLY}
+
+        async def reachable(url: str) -> bool:
+            try:
+                # Запрос без ключа подтверждает доступность нужного API, а не доступ к модели.
+                async with session.get(url, proxy=proxy, allow_redirects=False) as response:
+                    if response.status in (400, 403, 451) and is_region_block(response.status, await response.text()):
+                        return False
+                    return 200 <= response.status < 500
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
+                return False
+
+        results = await asyncio.gather(*(reachable(url) for url in targets))
+        available = {url for url, ok in zip(targets, results) if ok}
+        return bool(available), bool(available & preferred)
 
     async def _accepted(self, entries: list[tuple[Server, bool]]) -> list[tuple[Server, bool]]:
         """Отбрасывает ключи, которые Xray не принимает (один кривой ключ ломает весь конфиг)."""
@@ -654,13 +757,16 @@ class VPN:
         """Проверка серверов; в режиме auto упавшие перепроверяются с фрагментацией (или без неё)."""
         mode = config.VPN_FRAGMENT
         known = self.state.data["fragment"]
-        first = [(server, mode == "on" or (mode == "auto" and known.get(server.fingerprint) is True)) for server in servers]
+        first = [
+            (server, server.supports_fragment and (mode == "on" or (mode == "auto" and known.get(server.fingerprint) is True)))
+            for server in servers
+        ]
         results = await self._probe_pass(first)
         found = sum(1 for result in results.values() if result.usable(self.excluded))
         if mode == "auto" and found < FRAGMENT_RETRY_BELOW:
             retry = [
                 (server, not fragment) for server, fragment in first
-                if server.fingerprint in results and not results[server.fingerprint].ok
+                if server.supports_fragment and server.fingerprint in results and not results[server.fingerprint].ok
             ]
             if retry:
                 for fp, result in (await self._probe_pass(retry)).items():
@@ -675,6 +781,8 @@ class VPN:
         server = self.servers.get(result.fingerprint)
         if server is None:
             return False
+        result.name = server.name
+        result.fragment = result.fragment and server.supports_fragment
         if not await self._run_with_db(lambda db: main_config(server, result.fragment, config.VPN_PORT, db)):
             log.warning("VPN: Xray не принимает ключ «%s» — пропускаю", server.name)
             self.invalid.add(server.fingerprint)
@@ -684,6 +792,7 @@ class VPN:
         if self.suspect != result.fingerprint:
             self.suspect = None
         self.state.select(result)
+        self.state.data["fragment"][server.fingerprint] = result.fragment
         await self.state.save()
         return True
 
@@ -747,9 +856,10 @@ class VPN:
             if not line or "deprecated" in line.lower() or "started" in line.lower():
                 continue
             if "[Warning]" in line or "[Error]" in line or "failed" in line.lower():
-                log.warning("xray: %s", sanitize(line))
-            else:
-                log.debug("xray: %s", sanitize(line))
+                # Текст ответа внешнего прокси может содержать его имя пользователя или пароль.
+                category = next((kind for kind in ("certificate", "tls", "timeout", "refused", "dns", "closed")
+                                 if kind in line.lower()), "transport")
+                log.warning("xray: %s", category)
         if process is self.process:
             log.warning("VPN: Xray остановился (код %s) — поднимаю заново", await process.wait())
             self.process = None
@@ -757,14 +867,16 @@ class VPN:
 
     # --- перепроверка
 
-    async def wait_healthy(self, timeout: float) -> bool:
+    async def wait_healthy(self, timeout: float, *, after: str | None = None) -> bool:
         """Подождать, пока VPN сменит сбойный сервер, — чтобы ответила сильная модель, а не запасная."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.healthy:
+            if (self.current is not None and self.current.fingerprint != after
+                    and self.current.api_reachable and self.healthy):
                 return True
             await asyncio.sleep(1.0)
-        return self.healthy
+        return (self.current is not None and self.current.fingerprint != after
+                and self.current.api_reachable and self.healthy)
 
     @property
     def broken(self) -> bool:
@@ -819,6 +931,8 @@ class VPN:
             except Exception:
                 log.exception("VPN: ошибка при перепроверке серверов")
             delay = max(60, config.VPN_RECHECK_MINUTES * 60)
+            if self.source_due:
+                delay = min(delay, max(1, min(self.source_due.values()) - time.monotonic()))
 
     def _full_check_due(self) -> bool:
         last = (self.state.data.get("last_check") or {}).get("at") or 0
@@ -870,7 +984,8 @@ class VPN:
             # Ключ — в заголовке, а не в адресе: адрес может попасть в текст ошибки и в лог.
             headers = {"x-goog-api-key": config.GEMINI_API_KEY}
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(GEMINI_CHECK_URL, headers=headers, proxy=f"http://127.0.0.1:{port}") as response:
+                async with session.get(GEMINI_CHECK_URL, headers=headers, proxy=f"http://127.0.0.1:{port}",
+                                       allow_redirects=False) as response:
                     text = await response.text()
             return gemini_verdict(response.status, text)
         except (aiohttp.ClientError, TimeoutError, OSError):
@@ -912,10 +1027,17 @@ class VPN:
                 # Xray упал: сразу поднимаем его заново, чтобы Discord и нейросети не ждали полной проверки.
                 if not (self.current and await self.activate(self.current)):
                     await self.activate_direct()
+            refreshed = bool(self.source_due and min(self.source_due.values()) <= time.monotonic())
+            if refreshed:
+                previous = set(self.servers)
+                await self.refresh_servers()
+                changed = previous != self.servers.keys()
             if not full and self.current is None and self.ready:
                 # Напрямую: все серверы перебираем только по расписанию (_full_check_due). Но если на компьютере
                 # включили VPN — проверяем его сразу (это пара прокси, а не сотни серверов).
-                if not (await self.refresh_pc_proxies() and self.pc_found):
+                if not refreshed:
+                    changed = await self.refresh_pc_proxies() and self.pc_found
+                if not changed:
                     return self.status()
             # Сначала — один запрос через текущий сервер: жив — полную проверку (если пора) делаем спокойно,
             # мёртв — быстро ищем замену среди выборки, а не ждём проверки всех сотен серверов.
@@ -925,7 +1047,8 @@ class VPN:
                 return self.status()
             quick = self.current is not None and not alive and not self.need_full
             self.need_full = False
-            await self.refresh_servers()
+            if not refreshed:
+                await self.refresh_servers()
             now = time.time()
             blocked = self.state.blacklisted(now)
             current = self.current.fingerprint if self.current else None
@@ -934,29 +1057,36 @@ class VPN:
                 if fp not in self.invalid and fp not in blocked
             ]
             results = {}
+            choice = None
+
+            async def check(batch):
+                batch_results = await self.probe(batch)
+                results.update(batch_results)
+                self.state.record(batch_results, now)
+                return await self._choose_with_gemini(current, batch_results, now)
+
+            # При первом выборе не заставляем пользователя ждать проверки тысяч записей.
+            if self.current is None and len(candidates) > QUICK_CHECK_SIZE:
+                quick = True
             if quick:
                 # Текущий сервер сбоит: сначала быстро ищем замену среди недавно работавших.
-                results = await self.probe(quick_sample(candidates, self.state.data["good"]))
-                if not any(result.usable(self.excluded) for result in results.values()):
-                    quick = False  # среди выборки рабочих нет — проверяем всё
+                choice = await check(quick_sample(candidates, self.state.data["good"]))
+                quick = bool(choice and choice.api_reachable)
             if not quick:
-                results.update(await self.probe([s for s in candidates if s.fingerprint not in results]))
-            if not any(result.usable(self.excluded) for result in results.values()):
+                more = [s for s in candidates if s.fingerprint not in results]
+                if more:
+                    choice = (await check(more)) or choice
+            if choice is None or not choice.api_reachable:
                 # Все проверенные мимо — даём шанс недавно упавшим.
                 retry = [self.servers[fp] for fp in blocked if fp in self.servers and fp not in results]
                 if retry:
-                    results.update(await self.probe(retry))
-            self.state.record(results, now)
-            choice = await self._choose_with_gemini(current, results, now)
+                    choice = (await check(retry)) or choice
             working = sum(1 for result in results.values() if result.usable(self.excluded))
             wrong_country = sum(
                 1 for result in results.values() if result.ok and result.country in self.excluded
             )
             if choice is None:
-                if current in results and results[current].ok and self.ready:
-                    self.current = results[current]  # выход неудачный, но связь есть — лучше, чем ничего
-                else:
-                    await self.activate_direct(quiet=True)
+                await self.activate_direct(quiet=True)
                 if not quick and self.current is None:
                     self.direct_failures += 1
                 log.warning(

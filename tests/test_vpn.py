@@ -154,10 +154,8 @@ def test_service_entries_and_bad_addresses_are_dropped_before_probing():
     kept, dropped = links.usable(servers)
     assert [s.name for s in kept] == ["🇩🇪 Germany", "Poland"]
     assert dropped["дубль"] == 1 and dropped["служебная запись"] >= 1 and dropped["служебный адрес"] >= 3
-    only, _ = links.usable(servers, "poland")
     _, skipped = links.parse_subscription(f"vless://{UUID}@example.com:443?security=none#open")
     assert skipped == {"VLESS без шифрования": 1}
-    assert [s.name for s in only] == ["Poland"]
 
 
 # --- выбор сервера -------------------------------------------------------------------

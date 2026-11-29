@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
+import aiohttp
 from discord import app_commands
 from discord.ext import commands
 
@@ -61,6 +62,7 @@ DEFAULT_CHATTY_CHANNELS = ("основной-флуд", "олежа-кастом
 NAME = re.compile(r"(?<![\w-])(олег|олеж|кастомкин)\w*", re.IGNORECASE)
 
 HISTORY_LIMIT = 30
+HISTORY_TIMEOUT = 1.0
 HISTORY_MAX_AGE = timedelta(hours=6)
 LINE_LIMIT = 300
 # Длинный ответ режется до одной-двух фраз: у модели лучшая мысль обычно в начале, дальше вода.
@@ -163,8 +165,6 @@ ACTIVITY_WINDOW = 10 * 60
 ACTIVITY_MIN_MESSAGES = 4
 ACTIVITY_MIN_PEOPLE = 2
 
-USER_COOLDOWN = 6
-CHANNEL_COOLDOWN = 3
 REACTION_CHANCE = 0.3
 REACTION_COOLDOWN = 3 * 60
 
@@ -196,7 +196,6 @@ class Chat(commands.Cog):
         self.store = JsonStore(Path(config.DATA_DIR) / "oleg.json")
         self.memory = Memory(Path(config.DATA_DIR) / "memory.json")
         self.channels: dict[int, ChannelState] = {}
-        self.user_last: dict[int, float] = {}
         self.sleep_until = 0.0
         self.sleep_announced = False
         self.empty_in_row = 0
@@ -381,12 +380,12 @@ class Chat(commands.Cog):
         except discord.HTTPException:
             pass
 
-    async def reply_or_send(self, message: discord.Message, text: str) -> None:
+    async def reply_or_send(self, message: discord.Message, text: str) -> discord.Message:
         """Ответ на сообщение; если его успели удалить — просто в канал, с именем спросившего."""
         try:
-            await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            return await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         except discord.NotFound:
-            await message.channel.send(
+            return await message.channel.send(
                 f"{one_line(message.author.display_name)}, {text}", allowed_mentions=discord.AllowedMentions.none()
             )
 
@@ -458,16 +457,6 @@ class Chat(commands.Cog):
                 else:
                     await self.react(message, "🤐")
             return
-        if called:
-            # Зов не выбрасываем из-за частоты: просто чуть подождём, чтобы не тараторить.
-            wait = max(
-                USER_COOLDOWN - (now - self.user_last.get(message.author.id, 0)),
-                CHANNEL_COOLDOWN - (now - state.last_spoke),
-            )
-            if wait > 0:
-                await asyncio.sleep(min(wait, USER_COOLDOWN))
-            self.user_last[message.author.id] = time.time()
-
         try:
             # Настроение может продолжаться; приём меняется, чтобы шутки не шли под копирку.
             mood = pick_mood(message.content, state.last_mood)
@@ -483,10 +472,12 @@ class Chat(commands.Cog):
                 return pick_variant(text, allow_skip=allow_skip, avoid_openings=openings)
 
             async with typing_if_possible(message.channel):
+                generation_started = time.monotonic()
                 reply = await self.client.complete(
                     persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
                     validate=lambda text: choose(text) is not None, economy=not called,
                 )
+                generation_seconds = time.monotonic() - generation_started
             # Модель поняла просьбу, которую пропустил код: выполняет бот, со своими проверками прав.
             action = llm_actions.parse(parse_json(reply.text)) if called else None
             if action is not None and await self.run_action(message, action):
@@ -503,15 +494,16 @@ class Chat(commands.Cog):
                     log.info("Олег решил не встревать в #%s", message.channel)
                 return
             if called:
-                await self.reply_or_send(message, text)
+                sent = await self.reply_or_send(message, text)
             else:
-                await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+                sent = await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
             state.last_spoke = time.time()
             state.answers.append(state.last_spoke)
-            log.info(
-                "Олег ответил в #%s: %s, приём «%s» (%s, %d токенов)",
-                message.channel, mood[0], tactic[0], reply.model, reply.tokens,
-            )
+            # Обе метки времени берём у Discord. Часы компьютера могут отставать.
+            sent_at = getattr(sent, "created_at", None)
+            elapsed = (sent_at - message.created_at).total_seconds() if isinstance(sent_at, datetime) else None
+            log.info("Олег ответил (%s, %d токенов), генерация %.2f с%s", reply.model, reply.tokens,
+                     generation_seconds, f", от сообщения до отправки {elapsed:.2f} с" if elapsed is not None else "")
         except LLMUnavailable as error:
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
@@ -625,14 +617,21 @@ class Chat(commands.Cog):
         Если Олег отвечает из очереди, сообщения после вопроса не берём: иначе модель отвечает на чужую реплику.
         """
         oldest = discord.utils.utcnow() - HISTORY_MAX_AGE
-        history = [
-            msg async for msg in message.channel.history(
-                limit=HISTORY_LIMIT, after=oldest, before=message, oldest_first=False,
-            )
-        ]
-        history.insert(0, message)
-        history.reverse()
-        return history
+        try:
+            async with asyncio.timeout(HISTORY_TIMEOUT):
+                history = [
+                    msg async for msg in message.channel.history(
+                        limit=HISTORY_LIMIT, after=oldest, before=message, oldest_first=False,
+                    )
+                ]
+            return [*reversed(history), message]
+        except (discord.Forbidden, discord.NotFound):
+            return [message]
+        except (TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError):
+            cached = [msg for msg in self.bot.cached_messages
+                      if msg.channel.id == message.channel.id and msg.id < message.id and msg.created_at > oldest]
+            log.debug("История Discord недоступна, использую кеш канала")
+            return [*cached[-HISTORY_LIMIT:], message]
 
     async def collect_history(
         self, message: discord.Message, history: list[discord.Message] | None = None,
@@ -1500,18 +1499,20 @@ def strip_leading_name(text: str, member) -> str:
 
 @contextlib.asynccontextmanager
 async def typing_if_possible(channel):
-    """«Олег печатает…», но сбой Discord на этом индикаторе не должен обрывать сам ответ."""
-    indicator = channel.typing()
-    try:
-        await indicator.__aenter__()
-    except discord.HTTPException:
-        log.debug("Не удалось показать «печатает…» в #%s", channel)
-        indicator = None
+    """Показываем индикатор параллельно генерации даже при медленном Discord."""
+    async def indicate():
+        try:
+            async with channel.typing():
+                await asyncio.Event().wait()
+        except (discord.HTTPException, aiohttp.ClientError, OSError):
+            log.debug("Индикатор набора Discord недоступен")
+
+    task = asyncio.create_task(indicate())
     try:
         yield
     finally:
-        if indicator is not None:
-            await indicator.__aexit__(None, None, None)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 NAME_WORD = re.compile(r"[a-zа-яё]+", re.IGNORECASE)
