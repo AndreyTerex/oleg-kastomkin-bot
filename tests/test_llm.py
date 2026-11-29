@@ -21,14 +21,28 @@ def test_order_providers_follows_llm_order_and_keeps_model_order():
     assert [p.model for p in ordered] == ["gpt-oss-120b", "qwen", "deepseek", "nemotron", "x"]
 
 
-def test_default_chain_starts_with_groq_then_cloudflare():
+def test_default_chain_starts_with_gemini_then_groq_and_cloudflare():
     import config
 
-    assert config.LLM_ORDER[:3] == ["groq", "cloudflare", "openrouter"]
+    assert config.LLM_ORDER[:3] == ["gemini", "groq", "cloudflare"]
     assert "vercel" not in config.LLM_ORDER
-    assert config.GEMINI_MODELS[0].startswith("gemini-") and "flash" in config.GEMINI_MODELS[0]
+    assert config.GEMINI_MODELS[:2] == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert config.GROQ_MODELS[0] == "openai/gpt-oss-120b"
     assert not hasattr(config, "MISTRAL_API_KEY")
+
+
+def test_verified_update_migrates_only_old_compose_defaults(monkeypatch):
+    import config
+
+    old = "groq,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter"
+    for previous in (old, old.replace("groq,", "groq,cloudflare,")):
+        monkeypatch.setenv("LLM_ORDER", previous)
+        assert config.provider_order()[:3] == ["gemini", "groq", "cloudflare"]
+        monkeypatch.setenv("LLM_ORDER_OVERRIDE", previous)
+        assert config.provider_order() == previous.split(",")
+        monkeypatch.delenv("LLM_ORDER_OVERRIDE")
+    monkeypatch.setenv("LLM_ORDER", " cloudflare, Groq ")
+    assert config.provider_order() == ["cloudflare", "groq"]
 
 
 def test_region_block_detection():
@@ -133,6 +147,7 @@ def test_groq_cloudflare_vercel_failover_uses_each_services_credentials(monkeypa
             assert kwargs["json"]["messages"][-1] == {"role": "user", "content": "Привет"}
             if i == 1:
                 assert kwargs["json"]["options"]["rejectIfBusy"] is True
+                assert kwargs["json"]["chat_template_kwargs"] == {"enable_thinking": False}
             return super().post(url, **kwargs)
 
     chain = [p for p in llm.build_providers() if p.name in {"groq", "cloudflare", "vercel"}]
@@ -375,7 +390,7 @@ def test_scarce_detection_and_default_gemini_chain():
 
     assert llm.is_scarce_gemini("gemini-3.8-flash") and llm.is_scarce_gemini("gemini-3.5-flash")
     assert not llm.is_scarce_gemini("gemini-3.5-flash-lite")
-    assert config.GEMINI_MODELS[-1] == "gemini-3.5-flash-lite" and len(config.GEMINI_MODELS) == 5
+    assert "gemini-3.5-flash-lite" in config.GEMINI_MODELS and len(set(config.GEMINI_MODELS)) == 5
 
 
 def test_gemini_daily_quota_waits_until_pacific_midnight(monkeypatch):
@@ -553,7 +568,7 @@ def test_puter_joins_the_chain_only_with_a_token(monkeypatch):
     puter = [n for n in names if n.startswith("puter:")]
     assert puter[0] == "puter:x-ai/grok-4.1-fast"
     assert names.index(puter[0]) > max(i for i, n in enumerate(names) if n.startswith("gemini:"))
-    assert names[0].startswith("groq:")
+    assert names[0].startswith("gemini:")
 
 
 def test_out_of_credits_pauses_the_whole_provider(monkeypatch):

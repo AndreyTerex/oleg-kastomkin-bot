@@ -1,6 +1,4 @@
-"""Викторина в чате: раз в QUIZ_MINUTES, если в канале живое общение, Олежка загадывает чемпиона —
-по титулу, умению, описанию или кусочку портрета. Кто первым ответил — очко и QUIZ_COINS коинов.
-/quiz — вопрос прямо сейчас, /quiz-top — таблица знатоков."""
+"""Смешанная викторина в активном чате. /quiz позволяет выбрать тему, /quiz-top показывает очки."""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +6,7 @@ import io
 import logging
 import random
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -35,8 +34,8 @@ CORRECT_LINES = (
 # /quiz не чаще раза в столько секунд на канал — иначе коины фармятся вопросами подряд.
 MANUAL_COOLDOWN = 2 * 60
 TIMEOUT_LINES = (
-    "Никто не угадал (｡•́︿•̀｡) Это был **{answer}**!",
-    "Время вышло~ Правильный ответ — **{answer}**. Учим чемпионов, солнышки!",
+    "Никто не угадал (｡•́︿•̀｡) Ответ — **{answer}**!",
+    "Время вышло~ Правильный ответ — **{answer}**.",
 )
 
 
@@ -65,21 +64,28 @@ class Quiz(commands.Cog):
         self.store = JsonStore(Path(config.DATA_DIR) / "quiz.json")
         self.active: dict[int, Active] = {}
         self.activity: dict[int, float] = {}
-        self.asking: set[int] = set()
+        self.asking: dict[int, asyncio.Task[bool]] = {}
+        self.timers: set[asyncio.Task] = set()
+        self.closing = False
         self.last_manual: dict[int, float] = {}
         self._session: aiohttp.ClientSession | None = None
         self._catalog: tuple[str | None, dict] = (None, {})
 
     async def cog_load(self) -> None:
+        self.closing = False
         self.store.load()
         if config.QUIZ_MINUTES:
             self.loop.start()
 
     async def cog_unload(self) -> None:
-        self.loop.cancel()
-        for active in self.active.values():
-            if active.task:
-                active.task.cancel()
+        self.closing = True
+        pending = {*self.asking.values(), *self.timers}
+        if loop_task := self.loop.get_task():
+            pending.add(loop_task)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        self.active.clear()
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
@@ -98,14 +104,19 @@ class Quiz(commands.Cog):
         version = POOL.version
         if self._catalog[0] != version:
             payload = await self._json(CHAMPIONS_URL.format(version=version))
-            self._catalog = (version, payload["data"])
+            entries = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(entries, dict):
+                raise ValueError("Некорректный каталог чемпионов")
+            self._catalog = (version, entries)
         return self._catalog[1]
 
-    async def make_question(self) -> quiz.Question | None:
+    async def _league_question(self, recent: Sequence[str]) -> quiz.Question | None:
         catalog = await self.catalog()
         champions = {champion.id: champion for champion in await POOL.all()}
-        for _ in range(6):
-            champion_id = random.choice(list(catalog))
+        candidates = {f"lol:{quiz.normalize(entry['name'])}": champion_id for champion_id, entry in catalog.items()}
+        for _ in range(min(6, len(candidates))):
+            key = quiz.least_recent(candidates, recent)
+            champion_id = candidates.pop(key)
             entry = catalog[champion_id]
             kind = random.choice(quiz.QUESTION_KINDS)
             details = portrait = None
@@ -118,6 +129,20 @@ class Quiz(commands.Cog):
             if question:
                 return question
         return None
+
+    async def make_question(self, topic: str = "mixed", recent: Sequence[str] = ()) -> quiz.Question:
+        if topic == "mixed":
+            topic = quiz.least_recent(quiz.TOPICS, [key.partition(":")[0] for key in recent])
+        if topic == "lol":
+            try:
+                async with asyncio.timeout(5):
+                    question = await self._league_question(recent)
+                if question is not None:
+                    return question
+            except (aiohttp.ClientError, ChampionsUnavailable, OSError, KeyError, ValueError) as error:
+                log.info("Викторина использует локальный вопрос по LoL (%s)", type(error).__name__)
+        cards = {q.history_key: q for q in quiz.LOCAL_QUESTIONS[topic]}
+        return cards[quiz.least_recent(cards, recent)]
 
     # --- ход викторины ----------------------------------------------------------
 
@@ -156,28 +181,22 @@ class Quiz(commands.Cog):
     async def _before_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def ask(self, channel) -> bool:
+    async def ask(self, channel, topic: str = "mixed") -> bool:
         # Пока вопрос собирается (сеть), второй /quiz или цикл не должны задать ещё один в тот же канал.
-        if channel.id in self.asking or channel.id in self.active:
+        if self.closing or channel.id in self.asking or channel.id in self.active:
             return False
-        self.asking.add(channel.id)
+        task = asyncio.create_task(self._ask(channel, topic))
+        self.asking[channel.id] = task
         try:
-            return await self._ask(channel)
+            return await task
         finally:
-            self.asking.discard(channel.id)
+            self.asking.pop(channel.id, None)
 
-    async def _ask(self, channel) -> bool:
-        try:
-            question = await self.make_question()
-        except (aiohttp.ClientError, ChampionsUnavailable, TimeoutError, KeyError) as error:
-            log.info("Вопрос викторины не собрался: %s", type(error).__name__)
-            return False
-        if question is None:
-            return False
-        self._guild(channel.guild.id)["last_at"] = time.time()
-        await self.store.save()
+    async def _ask(self, channel, topic: str) -> bool:
+        guild = self._guild(channel.guild.id)
+        question = await self.make_question(topic, guild.get("recent", []))
         embed = discord.Embed(
-            title="🧠 Викторина от Олежки",
+            title=f"🧠 Викторина · {quiz.TOPICS[question.topic]}",
             description=f"{question.text}\n-# Пиши ответ в чат — у вас {config.QUIZ_ANSWER_SECONDS} секунд!",
             color=NEUTRAL,
         )
@@ -193,22 +212,29 @@ class Quiz(commands.Cog):
         active = Active(question, time.time())
         self.active[channel.id] = active
         active.task = asyncio.create_task(self._timer(channel, active))
+        self.timers.add(active.task)
+        active.task.add_done_callback(self.timers.discard)
+        guild["last_at"] = active.started
+        guild["recent"] = (guild.get("recent", []) + [question.history_key])[-quiz.HISTORY_LIMIT:]
+        await self.store.save()
         log.info("Викторина в #%s: %s → %s", channel, question.kind, question.answer)
         return True
 
     async def _timer(self, channel, active: Active) -> None:
         try:
             await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
-            if self.active.get(channel.id) is active:
+            if self.active.get(channel.id) is not active:
+                return
+            try:
                 await channel.send(f"💡 Подсказка: `{active.question.hint}`")
+            except discord.HTTPException:
+                pass
             await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
             if self.active.get(channel.id) is active:
                 self.active.pop(channel.id, None)
                 await channel.send(random.choice(TIMEOUT_LINES).format(answer=active.question.answer))
-        except asyncio.CancelledError:
-            pass
         except discord.HTTPException:
-            self.active.pop(channel.id, None)
+            pass
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -216,8 +242,7 @@ class Quiz(commands.Cog):
             return
         self.activity[message.channel.id] = time.time()
         active = self.active.get(message.channel.id)
-        if active is None or not quiz.is_correct(message.content, active.question.answer,
-                                                 (active.question.champion_id,)):
+        if active is None or not active.question.accepts(message.content):
             return
         self.active.pop(message.channel.id, None)
         if active.task:
@@ -240,9 +265,13 @@ class Quiz(commands.Cog):
 
     # --- команды ------------------------------------------------------------------
 
-    @app_commands.command(name="quiz", description="Викторина: Олежка загадает чемпиона прямо сейчас")
+    @app_commands.command(name="quiz", description="Задать вопрос викторины и при желании выбрать тему")
+    @app_commands.rename(topic="тема")
+    @app_commands.describe(topic="Без выбора темы вопросы будут чередоваться")
+    @app_commands.choices(topic=[app_commands.Choice(name=label, value=value)
+                                 for value, label in {"mixed": "Все темы", **quiz.TOPICS}.items()])
     @app_commands.guild_only()
-    async def quiz_now(self, interaction: discord.Interaction) -> None:
+    async def quiz_now(self, interaction: discord.Interaction, topic: str = "mixed") -> None:
         channel_id = interaction.channel_id
         if channel_id in self.active or channel_id in self.asking:
             await respond(interaction, "Вопрос уже висит — отвечайте в чат!")
@@ -251,12 +280,18 @@ class Quiz(commands.Cog):
         if wait > 0:
             await respond(interaction, f"Дай передохнуть~ Следующий вопрос можно <t:{int(time.time() + wait)}:R>.")
             return
-        self.last_manual[channel_id] = time.time()
-        await interaction.response.send_message("Загадываю… 🤔", ephemeral=True)
-        if not await self.ask(interaction.channel):
-            self.last_manual.pop(channel_id, None)
+        reserved_at = time.time()
+        self.last_manual[channel_id] = reserved_at
+        sent = False
+        try:
+            await interaction.response.send_message("Загадываю… 🤔", ephemeral=True)
+            sent = await self.ask(interaction.channel, topic)
+        finally:
+            if not sent and self.last_manual.get(channel_id) == reserved_at:
+                self.last_manual.pop(channel_id, None)
+        if not sent:
             await interaction.followup.send(
-                "Не получилось задать вопрос: Data Dragon не отвечает или мне нельзя писать в этот канал.",
+                "Не получилось задать вопрос. Проверьте, могу ли я писать в этот канал.",
                 ephemeral=True,
             )
 
@@ -272,7 +307,7 @@ class Quiz(commands.Cog):
         for index, (user_id, points) in enumerate(ranked, start=1):
             member = interaction.guild.get_member(int(user_id))
             lines.append(f"`{index}.` **{player_name(member) if member else f'<@{user_id}>'}** — {points}")
-        embed = discord.Embed(title="🧠 Знатоки чемпионов", description="\n".join(lines), color=NEUTRAL)
+        embed = discord.Embed(title="🧠 Знатоки викторины", description="\n".join(lines), color=NEUTRAL)
         await interaction.response.send_message(embed=embed)
 
 

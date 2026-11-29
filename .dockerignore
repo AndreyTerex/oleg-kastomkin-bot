@@ -1,6 +1,13 @@
 .git
 .gitignore
 .env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+*.7z
+*.log
+docker-compose.override.yml
 data/
 __pycache__/
 *.pyc
