@@ -754,27 +754,33 @@ def test_unknown_model_is_skipped_for_hours():
     assert not llm.is_auth_error(403, "User location is not supported")
 
 
-@pytest.mark.parametrize(("required", "current", "proxy", "expected"), [
-    (True, None, "builtin", "other:b"),
-    (True, object(), "builtin", "other:b"),
-    (False, object(), "builtin", "other:b"),
-    (False, None, "builtin", "gemini:a"),
-    (True, None, "external", "gemini:a"),
-    (True, None, None, "gemini:a"),
+@pytest.mark.parametrize(("direct_works", "active", "ready", "proxy", "expected_calls"), [
+    (True, False, False, "builtin", [("gemini", None)]),
+    (True, True, False, "builtin", [("gemini", None)]),
+    (False, False, False, "builtin", [("gemini", None), ("other", None)]),
+    (False, True, False, "builtin", [("gemini", None), ("other", None)]),
+    (False, True, True, "builtin", [("gemini", None), ("gemini", "builtin")]),
+    (False, False, False, "external", [("gemini", None), ("gemini", "external")]),
+    (True, False, False, None, [("gemini", None)]),
 ])
-def test_gemini_requires_confirmation_on_selected_vpn_route(monkeypatch, required, current, proxy, expected):
+def test_economy_gemini_uses_direct_or_confirmed_route(monkeypatch, direct_works, active, ready, proxy, expected_calls):
     from types import SimpleNamespace
 
     import config
     import llm
 
-    vpn = SimpleNamespace(healthy=True, broken=False, required=required, current=current, gemini_ready=False)
+    current = SimpleNamespace(fingerprint="node", api_reachable=True) if active else None
+    vpn = SimpleNamespace(healthy=active, broken=False, required=True, current=current, gemini_ready=ready)
     monkeypatch.setattr(config, "VPN_PROXY_URL", "builtin")
     monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
-    chain = [Provider("gemini", "u", "k", "a", proxy=proxy), provider("other", "b")]
+    chain = [Provider("gemini", "gemini", "k", "a", proxy=proxy), Provider("other", "other", "k", "b")]
     client = llm.LLMClient(chain)
-    client._session = _FakeSession([_ok("ok")])
-    assert asyncio.run(client.complete("s", "u", economy=True)).model == expected
+    session = client._session = _RouteSession()
+    if not direct_works:
+        session.fail.add(("gemini", None))
+    reply = asyncio.run(client.complete("s", "u", economy=True))
+    assert reply.model == ("gemini:a" if expected_calls[-1][0] == "gemini" else "other:b")
+    assert session.calls == expected_calls
 
 def test_non_json_gateway_overload_fails_over_before_siblings():
     import llm

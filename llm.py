@@ -470,8 +470,6 @@ class LLMClient:
             blocked = self._blocked_until.get(provider.label, 0)
             if blocked > time.time() and blocked != attempt.overload_until:
                 continue
-            if economy and _vpn_unavailable(provider):
-                continue
             if not attempt.deadline:
                 attempt.deadline = loop.time() + min(provider.timeout, config.LLM_PROVIDER_TIMEOUT)
             if max(loop.time(), attempt.ready_at) >= attempt.deadline:
