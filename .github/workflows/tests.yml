@@ -56,5 +56,40 @@ jobs:
             ghcr.io/andreyterex/oleg-kastomkin-bot:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  verified:
+    # Владелец ставит тег verified-v* на протестированный коммит main.
+    # Копируем ранее собранный образ этого коммита, сохраняя индекс и слои.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/verified-v')
+    needs: tests
+    runs-on: ubuntu-latest
+    concurrency: publish-oleg-verified
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Promote the existing main image by digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse 'HEAD^{commit}')"
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y skopeo
+          fi
+          echo "$REGISTRY_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="docker://ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest="sha256:$(skopeo inspect --raw "$image:$commit" | sha256sum | cut -d' ' -f1)"
+          revision="$(skopeo inspect --config "$image@$digest" | jq -er '.config.Labels["org.opencontainers.image.revision"]')"
+          test "$revision" = "$commit"
+          skopeo copy --all --preserve-digests "$image@$digest" "$image:verified"
+          test "sha256:$(skopeo inspect --raw "$image:verified" | sha256sum | cut -d' ' -f1)" = "$digest"

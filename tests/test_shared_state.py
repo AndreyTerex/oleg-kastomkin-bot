@@ -19,6 +19,44 @@ from stats import Stats, DuplicateGameError
 from storage import JsonStore, configure_shared, transaction
 
 
+@pytest.mark.parametrize("has_mirror", [False, True])
+def test_startup_state_read_timeout_obeys_mirror_ownership(database, monkeypatch, caplog, has_mirror):
+    import async_db
+    import local_mirror
+    from bot import ScrimBot
+
+    owner, _, directory, dsn, namespace = database
+    owner.close()
+    configure_shared(None)
+    if has_mirror:
+        local_mirror.write(directory, namespace, datasync.SYNC_FILES, {}, {})
+    monkeypatch.setattr(config, "DATA_DIR", directory)
+    monkeypatch.setattr(config, "DATABASE_URL", dsn)
+    monkeypatch.setattr(config, "SHARED_STATE_KEY", namespace)
+    monkeypatch.setattr(async_db, "OPERATION_TIMEOUT", 0.15)
+    monkeypatch.setattr("bot.SHARED_RETRY_SECONDS", 0.05)
+    caplog.set_level("INFO", logger="scrimbot")
+
+    async def run():
+        bot = ScrimBot()
+        with psycopg.connect(dsn) as blocker:
+            blocker.execute("LOCK TABLE oleg_state IN ACCESS EXCLUSIVE MODE")
+            ready = asyncio.create_task(bot.connect_shared())
+            await asyncio.sleep(0.3)
+            blocker.rollback()
+        try:
+            assert await asyncio.wait_for(ready, 2) is not has_mirror
+            if not has_mirror:
+                assert bot.shared_state.owned
+        finally:
+            if getattr(bot, "shared_state", None) is not None:
+                await bot.shared_state.aclose()
+        assert "чтение состояния" in caplog.text.lower()
+        assert ("запускаюсь с локальной копией" if has_mirror else "жду базу") in caplog.text.lower()
+
+    asyncio.run(run())
+
+
 @pytest.fixture
 def database(tmp_path):
     dsn = os.environ.get("TEST_POSTGRES_DSN")
@@ -757,9 +795,13 @@ def test_hung_connection_attempt_goes_offline_instead_of_piling_threads(monkeypa
     monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
     async def run():
         # Этот компьютер ни разу не владел базой — без неё не запускается (может работать другой экземпляр);
-        # процесс перезапустится с чистого листа, зависшие потоки не копятся.
-        with pytest.raises(shared_state.SharedStateDeadline):
-            await bot.acquire_shared(hanging, shared_state.SharedStateError, short_call)
+        waiting = asyncio.create_task(bot.acquire_shared(hanging, shared_state.SharedStateError, short_call))
+        await asyncio.sleep(0.3)
+        assert not waiting.done()
+        assert len(attempts) == 1
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
         # Последний владелец базы — работает без неё, а не падает.
         local_mirror.write(tmp_path, config.SHARED_STATE_KEY, datasync.SYNC_FILES, {}, {})
         assert await bot.acquire_shared(hanging, shared_state.SharedStateError, short_call) is None

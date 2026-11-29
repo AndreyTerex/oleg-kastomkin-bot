@@ -118,14 +118,13 @@ GEMINI_SCARCE: list[str] = [
 # VPN для нейросетей, закрытых из России (см. vpn.py): подписка и/или ключи vless://, trojan://, vmess://.
 # Бот сам запускает Xray как локальный прокси и ходит через него к нейросетям (LLM_PROXY_FOR) и к Discord.
 VPN_SUBSCRIPTION: str = os.getenv("VPN_SUBSCRIPTION", "").strip()
+VPN_SUBSCRIPTION_NATIVE: str = os.getenv("VPN_SUBSCRIPTION_NATIVE", "").strip()
 VPN_URL: str = os.getenv("VPN_URL", "").strip()
 # VPN этого компьютера (v2rayN, Hiddify, Clash, NekoRay…): auto — если ключей нет или ни один не работает, бот ищет
 # локальный прокси VPN-клиента компьютера (host.docker.internal, порты 10808, 10809, 2080, 12334, 7890, 7891, 1080)
 # и ходит через него к базе и нейросетям; off — не искать; или явно: socks5://адрес:порт / http://адрес:порт.
 PC_PROXY: str = os.getenv("PC_PROXY", "auto").strip() or "auto"
 PC_PROXY_ENABLED: bool = PC_PROXY.lower() not in ("off", "0", "no", "false", "нет")
-# Необязательно: брать только серверы, в названии которых есть это (регулярное выражение), например «DE|NL|Finland».
-VPN_FILTER: str = os.getenv("VPN_FILTER", "").strip()
 VPN_PORT: int = _env_int("VPN_PORT", 10809)
 # Страны ВЫХОДА, через которые не ходим: там Gemini и другие нейросети не работают.
 VPN_EXCLUDE_COUNTRIES: list[str] = [
@@ -158,20 +157,21 @@ XRAY_BIN: str = os.getenv("XRAY_BIN", "xray").strip() or "xray"
 
 # Google не пускает к Gemini из России («User location is not supported»). Если есть HTTP-прокси за рубежом,
 # укажите его: http://логин:пароль@адрес:порт. С VPN_SUBSCRIPTION / VPN_URL прокси подставляется сам.
-# Через прокси ходят провайдеры из LLM_PROXY_FOR (по умолчанию all — все нейросети).
-VPN_PROXY_URL: str = f"http://127.0.0.1:{VPN_PORT}" if (VPN_SUBSCRIPTION or VPN_URL or PC_PROXY_ENABLED) else ""
+# Прокси доступен как запасной маршрут для провайдеров из LLM_PROXY_FOR (по умолчанию all).
+VPN_PROXY_URL: str = f"http://127.0.0.1:{VPN_PORT}" if (
+    VPN_SUBSCRIPTION or VPN_SUBSCRIPTION_NATIVE or VPN_URL or PC_PROXY_ENABLED
+) else ""
 LLM_PROXY: str = os.getenv("LLM_PROXY", "").strip() or VPN_PROXY_URL
-# Сколько раз за запрос переспрашивать перегруженную модель (HTTP 503) перед переходом к следующей.
+# Общий бюджет генерации и бюджет одной модели на одном маршруте, включая повторы.
 LLM_REPLY_TIMEOUT: int = max(5, _env_int("LLM_REPLY_TIMEOUT", 35))
 LLM_PROVIDER_TIMEOUT: int = max(2, _env_int("LLM_PROVIDER_TIMEOUT", 12))
 LLM_OVERLOAD_RETRIES: int = max(0, _env_int("LLM_OVERLOAD_RETRIES", 3))
 LLM_PROXY_FOR: list[str] = [
     name.strip().lower() for name in os.getenv("LLM_PROXY_FOR", "all").split(",") if name.strip()
 ]
-# Нейросети, которые из России работают только через VPN: пока VPN сломан, их не спрашивают напрямую
-# (иначе отказ по региону отключил бы их на 15 минут), а пропускают до починки VPN.
-# Сколько секунд ждать, пока VPN сменит сбойный сервер, прежде чем отдать ответ модели без VPN (Z.ai, Groq).
+# Если доступные маршруты исчерпаны, ждём смену VPN не дольше этого значения и 3 секунд.
 LLM_VPN_WAIT: int = max(0, _env_int("LLM_VPN_WAIT", 25))
+# Предпочитаемые API при проверке серверов VPN. Прямой маршрут определяется фактическим ответом API.
 LLM_VPN_ONLY: list[str] = [
     name.strip().lower() for name in os.getenv("LLM_VPN_ONLY", "gemini").split(",") if name.strip()
 ]

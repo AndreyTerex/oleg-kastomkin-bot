@@ -156,10 +156,8 @@ def test_service_entries_and_bad_addresses_are_dropped_before_probing():
     kept, dropped = links.usable(servers)
     assert [s.name for s in kept] == ["🇩🇪 Germany", "Poland"]
     assert dropped["дубль"] == 1 and dropped["служебная запись"] >= 1 and dropped["служебный адрес"] >= 3
-    only, _ = links.usable(servers, "poland")
     _, skipped = links.parse_subscription(f"vless://{UUID}@example.com:443?security=none#open")
     assert skipped == {"VLESS без шифрования": 1}
-    assert [s.name for s in only] == ["Poland"]
 
 
 # --- выбор сервера -------------------------------------------------------------------
@@ -609,17 +607,28 @@ def test_auto_pc_vpn_not_found_is_not_an_outage(monkeypatch):
     assert client.required and Ops.vpn_broken(object())  # подписка задана, а сервера нет — тревога
 
 
-def test_subscription_refresh_keeps_last_usable_feed_alongside_static_keys(monkeypatch, caplog):
-    from unittest.mock import AsyncMock, MagicMock
-    monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://feed.invalid/sub")
-    monkeypatch.setattr(vpn.config, "VPN_URL", TROJAN)
-    monkeypatch.setattr(vpn.config, "PC_PROXY_ENABLED", False)
-    reply = MagicMock(status=200)
-    reply.text = AsyncMock(return_value=REALITY)
+def mock_subscription_response(monkeypatch, body):
+    from unittest.mock import MagicMock
+
+    reply = MagicMock(status=200, charset="utf-8")
+    reply.body = body
+
+    async def chunks(size):
+        yield reply.body.encode("utf-8")
+
+    reply.content.iter_chunked.side_effect = chunks
     session = MagicMock()
     session.return_value.__aenter__.return_value = MagicMock()
     session.return_value.__aenter__.return_value.get.return_value.__aenter__.return_value = reply
     monkeypatch.setattr(vpn.aiohttp, "ClientSession", session)
+    return reply
+
+
+def test_subscription_refresh_keeps_last_usable_feed_alongside_static_keys(monkeypatch, caplog):
+    monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://feed.invalid/sub")
+    monkeypatch.setattr(vpn.config, "VPN_URL", TROJAN)
+    monkeypatch.setattr(vpn.config, "PC_PROXY_ENABLED", False)
+    reply = mock_subscription_response(monkeypatch, REALITY)
     client = vpn.VPN()
 
     def names():
@@ -632,35 +641,32 @@ def test_subscription_refresh_keeps_last_usable_feed_alongside_static_keys(monke
     assert names() == {"Sweden", "🇩🇪 Germany"}
     reply.status = 200
     caplog.set_level("INFO", logger="scrimbot.vpn")
-    reply.text.return_value = '{"type":"secret-feed-token"}'
+    reply.body = '{"type":"secret-feed-token"}'
     assert names() == {"Sweden", "🇩🇪 Germany"}
     assert "secret-feed-token" not in caplog.text
     for body in ("temporary maintenance", '{"outbounds":7}', '{"type":"trojan","tls":42}', "vmess://W10="):
-        reply.text.return_value = body
+        reply.body = body
         assert names() == {"Sweden", "🇩🇪 Germany"}
-    reply.text.return_value = XHTTP
+    reply.body = XHTTP
     assert names() == {"Sweden", "Finland XHTTP"}
 
 
 def test_exhausted_subscription_refetches_before_normal_cache_expiry(monkeypatch, tmp_path):
-    from unittest.mock import AsyncMock, MagicMock
     monkeypatch.setattr(vpn.config, "VPN_SUBSCRIPTION", "https://feed.invalid/sub")
     monkeypatch.setattr(vpn.config, "VPN_URL", "")
     monkeypatch.setattr(vpn.config, "PC_PROXY_ENABLED", False)
     now = [1_000_000.]
-    monkeypatch.setattr(vpn.time, "time", lambda: now[0])
-    reply = MagicMock(status=200)
-    reply.text = AsyncMock(return_value=REALITY)
-    session = MagicMock()
-    session.return_value.__aenter__.return_value = MagicMock()
-    session.return_value.__aenter__.return_value.get.return_value.__aenter__.return_value = reply
-    monkeypatch.setattr(vpn.aiohttp, "ClientSession", session)
+    from unittest.mock import Mock
+    clock = Mock(wraps=vpn.time)
+    clock.time.side_effect = clock.monotonic.side_effect = lambda: now[0]
+    monkeypatch.setattr(vpn, "time", clock)
+    reply = mock_subscription_response(monkeypatch, REALITY)
     client = vpn.VPN()
     client.state = vpn.VpnState(tmp_path / "vpn.json")
     client.state.load()
     asyncio.run(client.refresh_servers())
     client.direct_failures = 1
-    reply.text.return_value = XHTTP
+    reply.body = XHTTP
     now[0] += 1
     asyncio.run(client.refresh_servers())
     assert {s.name for s in client.servers.values()} == {"🇩🇪 Germany"}

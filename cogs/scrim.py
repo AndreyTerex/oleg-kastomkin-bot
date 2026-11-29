@@ -55,12 +55,6 @@ class CaptainsView(discord.ui.View):
             return False
         return True
 
-    def expired_embed(self) -> discord.Embed:
-        embed = self.build_embed()
-        embed.color = discord.Color.dark_grey()
-        embed.set_footer(text=self.expired_hint)
-        return embed
-
     async def on_timeout(self) -> None:
         for item in self.children:
             item.disabled = True
@@ -209,6 +203,12 @@ class DraftView(discord.ui.View):
                 value=captain.mention if captain else "—",
                 inline=False,
             )
+        return embed
+
+    def expired_embed(self) -> discord.Embed:
+        embed = self.build_embed()
+        embed.color = discord.Color.dark_grey()
+        embed.set_footer(text=self.expired_hint)
         return embed
 
     async def handle_pick(self, interaction: discord.Interaction, player_id: int) -> None:
