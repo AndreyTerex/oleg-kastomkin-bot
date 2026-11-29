@@ -277,7 +277,11 @@ def build_providers() -> list[Provider]:
             api_key=cloudflare_token,
             model=config.CLOUDFLARE_MODEL,
             max_tokens_field="max_completion_tokens",
-            options={"options": {"rejectIfBusy": True}},
+            options={
+                "options": {"rejectIfBusy": True},
+                **({"chat_template_kwargs": {"enable_thinking": False}}
+                   if config.CLOUDFLARE_MODEL == "@cf/zai-org/glm-4.7-flash" else {}),
+            },
         ))
     # Cloudflare и Vercel оба называют свой сервис AI Gateway. Токен Cloudflare остаётся у Cloudflare.
     if ("vercel" in config.LLM_ORDER and gateway_key and distinct_credentials

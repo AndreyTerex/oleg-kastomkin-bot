@@ -34,7 +34,7 @@ TOKEN: str = os.getenv("DISCORD_TOKEN", "").strip()
 # Без него — глобально, но обновление у клиентов занимает до часа.
 GUILD_ID: int = _env_int("GUILD_ID")
 
-# Groq — первый провайдер чата по умолчанию.
+# Groq — быстрый резерв для чата.
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
 # Модели по порядку: если у первой кончился лимит, отвечает следующая.
 GROQ_MODELS: list[str] = [
@@ -101,14 +101,13 @@ HF_MODELS: list[str] = [
     if model.strip()
 ]
 
-# Ключ Google AI Studio (aistudio.google.com → Get API key): бесплатные Gemini Flash — лучшие из бесплатных
-# по-русски. Модели по порядку: самая сильная Flash, при перегрузке — следующая.
+# Для прямых обращений сначала Flash 3.6; список можно заменить в GEMINI_MODELS.
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODELS: list[str] = [
     model.strip()
     for model in os.getenv(
         "GEMINI_MODELS",
-        "gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite",
+        "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash",
     ).split(",")
     if model.strip()
 ]
@@ -190,14 +189,23 @@ VPN_FOR_DISCORD: bool = os.getenv("VPN_FOR_DISCORD", "0").strip().lower() not in
 VPN_FOR_DATABASE: bool = os.getenv("VPN_FOR_DATABASE", "1").strip().lower() not in ("0", "false", "no", "off", "нет")
 VPN_DB_PORT: int = _env_int("VPN_DB_PORT", VPN_PORT - 1)
 
-# Провайдеры без настроенных ключей пропускаются.
-LLM_ORDER: list[str] = [
-    name.strip().lower()
-    for name in os.getenv(
-        "LLM_ORDER", "groq,cloudflare,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter"
-    ).split(",")
-    if name.strip()
-]
+DEFAULT_LLM_ORDER = "gemini,groq,cloudflare,openrouter,tokenharbor,zai,huggingface,agentrouter,puter"
+# Watchtower сохраняет окружение контейнера, в том числе прежние значения по умолчанию из Compose.
+_PREVIOUS_COMPOSE_ORDERS = {
+    "groq,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter",
+    "groq,cloudflare,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter",
+}
+
+
+def provider_order() -> list[str]:
+    pinned = os.getenv("LLM_ORDER_OVERRIDE", "").strip()
+    setting = os.getenv("LLM_ORDER", DEFAULT_LLM_ORDER)
+    if not pinned and setting in _PREVIOUS_COMPOSE_ORDERS:
+        setting = DEFAULT_LLM_ORDER
+    return [name.strip().lower() for name in (pinned or setting).split(",") if name.strip()]
+
+
+LLM_ORDER = provider_order()
 
 # Каталог для сохранения состояния (в Docker смонтирован как volume).
 DATA_DIR: str = os.getenv("DATA_DIR", "data")

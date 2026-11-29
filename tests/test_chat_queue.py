@@ -92,6 +92,27 @@ class ChatFixture:
         return message
 
 
+@pytest.mark.parametrize(("author", "perspective"), [
+    (11, "Сторона автора вопроса в этом сборе — синяя. Соперники автора — красные."),
+    (22, "Сторона автора вопроса в этом сборе — красная. Соперники автора — синие."),
+    (33, "Сторона автора вопроса в этом сборе неизвестна."),
+])
+def test_draft_prompt_uses_author_id_when_players_have_the_same_name(monkeypatch, author, perspective):
+    chat = ChatFixture(monkeypatch)
+    record = {"teams": [[11], [22]], "deal": {"champions": {"11": ["Сона"], "22": ["Вейгар"]}}}
+    lobby = NS(latest_open_record=lambda guild: (1, record), members_from_ids=lambda guild, ids: [])
+    chat.cog.bot.get_cog = lambda name: lobby if name == "Lobby" else None
+    chat.guild.get_member = lambda uid: NS(display_name="Искра")
+    question = chat.message(1, author, "Олег, кого нам забанить?")
+    question.author.display_name = "Искра"
+    prompt, _ = asyncio.run(chat.cog.build_prompt(question, called=True, help_mode=True))
+    context = prompt.split("<context>")[1].split("</context>")[0]
+    assert perspective in context
+    assert "Синяя сторона: Искра — Сона." in context
+    assert "Красная сторона: Искра — Вейгар." in context
+    assert '"reply"' in prompt and '"action"' in prompt
+
+
 def test_busy_calls_answer_each_question_once_with_its_own_context(monkeypatch):
     chat = ChatFixture(monkeypatch)
     first = chat.message(1, 11, "Олег, какие новости?", age=3)

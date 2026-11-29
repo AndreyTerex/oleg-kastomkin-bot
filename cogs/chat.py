@@ -609,7 +609,7 @@ class Chat(commands.Cog):
         question = "\n".join(question_lines(message, self.bot.user, self.opted_out)) if called else ""
         recent_text = " ".join([*lines[-8:], question])
         if help_mode or LOBBY_TOPIC.search(recent_text):
-            lobby = self.lobby_summary(message.guild)
+            lobby = self.lobby_summary(message.guild, author_id=message.author.id if called else None)
             if lobby:
                 facts.append(lobby)
         # Про статистику спрашивают и без слова «статистика»: «где ещё трое?» под постом таблицы лидеров.
@@ -1065,7 +1065,7 @@ class Chat(commands.Cog):
             lines.append(f"{lane.label} ({lane.title}): {shown or 'никто не отметил'}")
         return "Кто какие линии отметил на сервере:\n" + "\n".join(lines)
 
-    def lobby_summary(self, guild: discord.Guild) -> str | None:
+    def lobby_summary(self, guild: discord.Guild, *, author_id: int | None = None) -> str | None:
         lobby_cog = self.bot.get_cog("Lobby")
         if lobby_cog is None:
             return None
@@ -1085,7 +1085,7 @@ class Chat(commands.Cog):
             f"Ближайший сбор: {title}, {record.get('time')}, записались {going} из {target}. "
             f"Играют: {names('in')}. Запасные: {names('sub')}. Не смогут: {names('out')}."
         )
-        deal = deal_summary(guild, record)
+        deal = deal_summary(guild, record, author_id=author_id)
         return f"{summary}\n{deal}" if deal else summary
 
     def player_stats(self, guild_id: int, user_id: int):
@@ -1592,7 +1592,7 @@ def _common_start(word: str, token: str) -> bool:
     return common >= max(4, min(len(word), len(token)) - 2)
 
 
-def deal_summary(guild: discord.Guild, record: dict) -> str | None:
+def deal_summary(guild: discord.Guild, record: dict, *, author_id: int | None = None) -> str | None:
     """Команды и раздача ближайшего сбора — чтобы на «кого забанить?» Олег смотрел на настоящих чемпионов."""
     teams = record.get("teams") or []
     if len(teams) != 2:
@@ -1601,6 +1601,13 @@ def deal_summary(guild: discord.Guild, record: dict) -> str | None:
     lanes = deal.get("lanes") or {}
     champions = deal.get("champions") or {}
     lines = ["Команды поделены. Раздача (игрок — линия — выпавшие чемпионы; берёт одного из них):"]
+    if author_id is not None:
+        blue, red = [any(str(uid) == str(author_id) for uid in team) for team in teams]
+        if blue != red:
+            side, opponents = ("синяя", "красные") if blue else ("красная", "синие")
+            lines.append(f"Сторона автора вопроса в этом сборе — {side}. Соперники автора — {opponents}.")
+        else:
+            lines.append("Сторона автора вопроса в этом сборе неизвестна.")
     for side, ids in zip(("Синяя сторона", "Красная сторона"), teams):
         players = []
         for user_id in ids:
@@ -1611,7 +1618,7 @@ def deal_summary(guild: discord.Guild, record: dict) -> str | None:
             players.append(f"{name}" + (f" — {lane.label}" if lane else "") + (f" — {picks}" if picks else ""))
         lines.append(f"{side}: " + "; ".join(players) + ".")
     if not champions:
-        lines.append("Чемпионов бот не раздавал — каждый берёт кого хочет.")
+        lines.append("Данных о выпавших чемпионах в этом сборе нет.")
     return "\n".join(lines)
 
 
