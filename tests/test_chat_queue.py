@@ -52,8 +52,6 @@ def test_salvage_variants_from_cut_json():
 
 class ChatFixture:
     def __init__(self, monkeypatch):
-        monkeypatch.setattr(chat_module, "USER_COOLDOWN", 0)
-        monkeypatch.setattr(chat_module, "CHANNEL_COOLDOWN", 0)
         self.prompts = []
         self.replies = []
         self.messages = []

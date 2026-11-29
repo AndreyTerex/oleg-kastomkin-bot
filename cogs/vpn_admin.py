@@ -24,7 +24,7 @@ def status_embed(status: dict) -> discord.Embed:
     if not status["enabled"]:
         return discord.Embed(
             title="VPN выключен",
-            description="В `.env` не задан `VPN_SUBSCRIPTION` или `VPN_URL`.",
+            description="Укажите в `.env` один из источников: `VPN_SUBSCRIPTION`, `VPN_SUBSCRIPTION_NATIVE` или `VPN_URL`.",
             color=WARNING,
         )
     working = status["server"] and status["running"]

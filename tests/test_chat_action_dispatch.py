@@ -17,8 +17,6 @@ from cogs import chat, lobby
 @pytest.fixture
 def conversation(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(chat, "USER_COOLDOWN", 0)
-    monkeypatch.setattr(chat, "CHANNEL_COOLDOWN", 0)
     people = [
         NS(id=i, name=f"user{i}", global_name=None, display_name=name, roles=[], bot=False,
            guild_permissions=NS(manage_roles=False, manage_events=False))

@@ -1,6 +1,6 @@
 """Разбор VPN-ключей и подписок в outbound'ы Xray. Без сети и без запуска Xray — чистые функции.
 
-Поддерживается: VLESS, Trojan, VMess, Shadowsocks, Hysteria2 — ссылками, а также подписки base64-списком,
+Поддерживается: VLESS, Trojan, VMess, Shadowsocks, Hysteria2 и NaïveProxy HTTPS — ссылками, а также подписки base64-списком,
 простым списком и JSON (массив конфигов Xray или конфиг sing-box).
 
 Секреты (uuid, пароли, адреса серверов) живут только в outbound'ах: в repr, логи и data/vpn.json
@@ -39,6 +39,11 @@ class Server:
     outbound: dict = field(repr=False, compare=False, hash=False)
     address: str = field(repr=False, default="")
     port: int = field(repr=False, default=0)
+
+    @property
+    def supports_fragment(self) -> bool:
+        # Xray 26.10.29 с dialerProxy возвращает зашифрованные TLS-записи в ответе CONNECT.
+        return self.protocol != "naive+https"
 
 
 # --- помощники ------------------------------------------------------------------
@@ -325,9 +330,50 @@ def _parse_url_style(link: str, scheme: str) -> tuple[str, dict]:
     return unquote(parts.fragment), outbound
 
 
+def _parse_naive(link: str) -> Server:
+    try:
+        parts = urlsplit(link)
+        address, port = _host_port(parts)
+        address = address.encode("idna").decode("ascii")
+        user = unquote(parts.username or "", errors="strict")
+        password = unquote(parts.password or "", errors="strict")
+    except ValueError:
+        raise ValueError("битый ключ NaïveProxy") from None
+    if parts.query or parts.path not in ("", "/"):
+        raise Unsupported("параметры NaïveProxy")
+    if (parts.netloc.count("@") != 1 or "\\" in parts.netloc or not address or not port
+            or not user or not password or ":" in user
+            or re.search(r"[\x00-\x1f\x7f]", link + user + password)):
+        raise ValueError("битый ключ NaïveProxy")
+    if ":" in address:
+        if "%" in address:
+            raise ValueError("битый адрес NaïveProxy")
+        ipaddress.IPv6Address(address)
+    elif not re.fullmatch(r"[a-z0-9.-]+", address, re.ASCII):
+        raise ValueError("битый адрес NaïveProxy")
+
+    # NaïveProxy принимает обычный HTTP/2 CONNECT без согласования padding.
+    # Xray отправляет Basic только прокси после TLS с проверкой его имени.
+    outbound = {
+        "protocol": "http",
+        "settings": {"address": address, "port": port, "user": user, "pass": password},
+        "streamSettings": {"network": "tcp", "security": "tls",
+                           "tlsSettings": {"serverName": address, "alpn": ["h2", "http/1.1"]}},
+    }
+    fingerprint = _fingerprint(_normalize_link(link))
+    remark = unquote(parts.fragment)
+    flag = re.search(r"[🇦-🇿]{2}", remark)
+    name = f"NaïveProxy {fingerprint[:8]}"
+    if flag:
+        name = f"{flag.group()} {name}"
+    if is_service_entry(remark):
+        name = "Служебная запись подписки"
+    return Server(name, "naive+https", fingerprint, outbound, address, port)
+
+
 SCHEMES = {
     "vless://": "vless", "trojan://": "trojan", "vmess://": "vmess", "ss://": "ss",
-    "hysteria2://": "hysteria2", "hy2://": "hysteria2",
+    "hysteria2://": "hysteria2", "hy2://": "hysteria2", "naive+https://": "naive+https",
 }
 
 
@@ -338,6 +384,8 @@ def parse_link(link: str) -> Server:
     scheme = next((kind for prefix, kind in SCHEMES.items() if lowered.startswith(prefix)), None)
     if scheme is None:
         raise Unsupported(lowered.split("://", 1)[0] + "://" if "://" in lowered else "неизвестный формат")
+    if scheme == "naive+https":
+        return _parse_naive(link)
     try:
         if scheme == "vmess":
             name, outbound = _parse_vmess(link)
@@ -478,7 +526,7 @@ def parse_subscription(text: str) -> tuple[list[Server], Counter]:
         if body.lstrip()[:1] in "[{":
             return parse_subscription(body)
     servers: list[Server] = []
-    for line in re.split(r"[\r\n]+|\s(?=[a-z0-9]+://)", body):
+    for line in re.split(r"[\r\n]+|\s(?=[a-z][a-z0-9+.\-]*://)", body, flags=re.IGNORECASE):
         line = line.strip()
         if "://" not in line:
             continue
@@ -491,9 +539,8 @@ def parse_subscription(text: str) -> tuple[list[Server], Counter]:
     return servers, skipped
 
 
-def usable(servers: list[Server], name_filter: str = "") -> tuple[list[Server], Counter]:
-    """Отсев мусора до проверки: служебные записи, заглушки-адреса, дубли, фильтр по названию."""
-    pattern = re.compile(name_filter, re.IGNORECASE) if name_filter else None
+def usable(servers: list[Server]) -> tuple[list[Server], Counter]:
+    """Отсев служебных записей, адресов-заглушек и дублей до сетевой проверки."""
     kept: list[Server] = []
     seen: set[str] = set()
     dropped: Counter = Counter()
@@ -504,11 +551,7 @@ def usable(servers: list[Server], name_filter: str = "") -> tuple[list[Server], 
             dropped["служебный адрес"] += 1
         elif is_service_entry(server.name):
             dropped["служебная запись"] += 1
-        elif pattern is not None and not pattern.search(server.name):
-            dropped["не подходит под VPN_FILTER"] += 1
         else:
             kept.append(server)
             seen.add(server.fingerprint)
-            continue
-        seen.add(server.fingerprint)
     return kept, dropped

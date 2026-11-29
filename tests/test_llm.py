@@ -103,6 +103,125 @@ def _ok(text):
     return 200, {"choices": [{"message": {"content": text}}]}
 
 
+class _RouteSession:
+    closed = False
+
+    def __init__(self):
+        self.calls = []
+        self.fail = set()
+        self.responses = {}
+
+    def post(self, url, *, proxy, **kwargs):
+        self.calls.append((url, proxy))
+        if (url, proxy) in self.fail:
+            raise TimeoutError()
+        return _FakeResponse(*self.responses.get((url, proxy), _ok("ответ")))
+
+
+def test_reuses_confirmed_route_only_for_that_provider_and_recovers_direct(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import config
+    import llm
+
+    proxy = "http://127.0.0.1:10809"
+    monkeypatch.setattr(config, "VPN_PROXY_URL", proxy)
+    monkeypatch.setattr(llm, "VPN_CLIENT", SimpleNamespace(
+        current=SimpleNamespace(fingerprint="first", api_reachable=True), healthy=True, started=False,
+        report_failure=lambda **reason: None))
+    client = llm.LLMClient([Provider(name, name, "fake", "model", proxy=proxy) for name in ("a", "b")])
+    session = client._session = _RouteSession()
+
+    async def ask(name):
+        assert (await client.complete("s", "u", only={name})).text == "ответ"
+
+    async def run():
+        session.fail.add(("a", None))
+        await ask("a")
+        await ask("b")
+        await ask("a")
+        session.fail = {("a", proxy)}
+        await ask("a")
+        await ask("a")
+
+    asyncio.run(run())
+    assert session.calls == [
+        ("a", None), ("a", proxy), ("b", None), ("a", proxy), ("a", proxy), ("a", None), ("a", None),
+    ]
+
+
+def test_confirmed_route_expires_and_is_scoped_to_the_live_vpn_server(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import config
+    import llm
+
+    proxy = "http://127.0.0.1:10809"
+    monkeypatch.setattr(config, "VPN_PROXY_URL", proxy)
+    clock = Mock(wraps=llm.time)
+    monkeypatch.setattr(llm, "time", clock)
+
+    async def run(change):
+        vpn = SimpleNamespace(current=SimpleNamespace(fingerprint="first", api_reachable=True),
+                              healthy=True, started=False)
+        monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
+        client = llm.LLMClient([Provider("a", "a", "fake", "model", proxy=proxy)])
+        session = client._session = _RouteSession()
+        session.fail.add(("a", None))
+        clock.monotonic.return_value = 1000
+        await client.complete("s", "u")
+        session.fail.clear()
+        await client.complete("s", "u")
+        assert session.calls == [("a", None), ("a", proxy), ("a", proxy)]
+        if change == "expiry":
+            clock.monotonic.return_value += 300
+        elif change == "server":
+            vpn.current = SimpleNamespace(fingerprint="replacement", api_reachable=True)
+        else:
+            vpn.current, vpn.healthy = None, False
+        await client.complete("s", "u")
+        assert session.calls[-1] == ("a", None)
+
+    for change in ("expiry", "server", "offline"):
+        asyncio.run(run(change))
+
+
+def test_preferred_proxy_overload_retries_direct_once_within_reply_budget(monkeypatch):
+    import asyncio
+    import pytest
+    import config
+    import llm
+
+    proxy = "http://proxy.invalid:8123"
+    monkeypatch.setattr(config, "LLM_REPLY_TIMEOUT", 0.2)
+    monkeypatch.setattr(config, "LLM_OVERLOAD_RETRIES", 3)
+
+    async def run(status):
+        client = llm.LLMClient([Provider("a", "a", "fake", "model", proxy=proxy)])
+        session = client._session = _RouteSession()
+        session.fail.add(("a", None))
+        await client.complete("s", "u")
+        session.calls.clear()
+        session.fail.clear()
+        session.responses["a", proxy] = (status, {"error": {"message": "busy"}})
+        if status in (500, 503):
+            assert (await client.complete("s", "u")).text == "ответ"
+            assert session.calls == [("a", proxy), ("a", None)]
+            assert (await client.complete("s", "u")).text == "ответ"
+            assert session.calls[-1] == ("a", None)
+        else:
+            with pytest.raises(llm.LLMUnavailable):
+                await client.complete("s", "u")
+            assert session.calls == [("a", proxy)]
+            assert client.all_blocked()
+
+    for status in (503, 500, 401, 402, 429):
+        asyncio.run(run(status))
+
+
 def test_overload_tries_an_independent_provider_before_siblings_or_backoff(monkeypatch):
     import llm
 
@@ -225,6 +344,7 @@ def test_seconds_until_google_reset_is_within_a_day():
 
 def test_broken_vpn_sends_next_models_direct(monkeypatch):
     import asyncio
+    from types import SimpleNamespace
 
     import aiohttp
 
@@ -235,11 +355,12 @@ def test_broken_vpn_sends_next_models_direct(monkeypatch):
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
-        required, current = True, object()
+        required = True
         gemini_ready = property(lambda self: self.healthy)
 
         healthy = True
         broken = False
+        current = SimpleNamespace(fingerprint="initial", api_reachable=True)
         reports = []
 
         def report_failure(self, **kwargs):
@@ -261,11 +382,14 @@ def test_broken_vpn_sends_next_models_direct(monkeypatch):
         def post(self, url, **kwargs):
             self.proxies.append(kwargs["proxy"])
             proxy = kwargs["proxy"]
+            model = kwargs["json"]["model"]
 
             class Pending:
                 async def __aenter__(self_inner):
                     if proxy:
                         raise aiohttp.ClientConnectionError("SSL handshake is taking longer than 8 seconds")
+                    if model.startswith("gemini"):
+                        return _FakeResponse(400, {"error": {"message": "User location is not supported"}})
                     return _FakeResponse(*_ok("ответ напрямую"))
 
                 async def __aexit__(self_inner, *exc):
@@ -283,13 +407,14 @@ def test_broken_vpn_sends_next_models_direct(monkeypatch):
     reply = asyncio.run(client.complete("s", "u"))
     assert reply.text == "ответ напрямую" and reply.model == "groq:oss"
     # Вторую Gemini напрямую не спрашиваем (из России не пустят), Groq — уже без прокси, без таймаутов.
-    assert client._session.proxies == [vpn_url, None]
+    assert client._session.proxies == [None, vpn_url, None]
     assert "gemini:gemini-3.5-flash-lite" not in client._blocked_until  # и не отключаем её надолго
     assert fake.reports == [{"connection": True}]
 
 
 def test_confirmed_connection_timeout_marks_vpn_broken(monkeypatch):
     import asyncio
+    from types import SimpleNamespace
 
     import aiohttp
     import config
@@ -301,10 +426,11 @@ def test_confirmed_connection_timeout_marks_vpn_broken(monkeypatch):
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
-        required, current = True, object()
+        required = True
         gemini_ready = property(lambda self: self.healthy)
 
         healthy, broken, reports = True, False, []
+        current = SimpleNamespace(fingerprint="initial", api_reachable=True)
 
         def report_failure(self, **kwargs):
             self.reports.append(kwargs)
@@ -323,11 +449,14 @@ def test_confirmed_connection_timeout_marks_vpn_broken(monkeypatch):
         def post(self, url, **kwargs):
             self.proxies.append(kwargs["proxy"])
             proxy = kwargs["proxy"]
+            model = kwargs["json"]["model"]
 
             class Pending:
                 async def __aenter__(self_inner):
                     if proxy:
                         raise aiohttp.ConnectionTimeoutError()
+                    if model.startswith("gemini"):
+                        return _FakeResponse(400, {"error": {"message": "User location is not supported"}})
                     return _FakeResponse(*_ok("zai напрямую"))
 
                 async def __aexit__(self_inner, *exc):
@@ -344,7 +473,8 @@ def test_confirmed_connection_timeout_marks_vpn_broken(monkeypatch):
     client._session = Session()
     reply = asyncio.run(client.complete("s", "u"))
     # Одна Gemini протупила через VPN — вторую не ждём, Z.ai отвечает напрямую.
-    assert reply.model == "zai:glm-4.7-flash" and client._session.proxies == [vpn_url, None]
+    assert reply.model == "zai:glm-4.7-flash" and client._session.proxies == [None, vpn_url, None]
+    assert fake.reports == [{"connection": True}]
 
 
 def test_puter_joins_the_chain_only_with_a_token(monkeypatch):
@@ -395,6 +525,7 @@ def test_zai_comes_before_groq(monkeypatch):
 
 def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch):
     import asyncio
+    from types import SimpleNamespace
 
     import aiohttp
 
@@ -405,10 +536,12 @@ def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch
     monkeypatch.setattr(config, "VPN_PROXY_URL", vpn_url)
 
     class FakeVpn:
-        required, current = True, object()
+        required = True
         gemini_ready = property(lambda self: self.healthy)
 
         healthy, broken, waits = True, False, []
+        current = SimpleNamespace(fingerprint="initial", api_reachable=True)
+        started = True
 
         def report_failure(self, **kwargs):
             self.healthy, self.broken = False, True
@@ -416,6 +549,7 @@ def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch
         async def wait_healthy(self, timeout):
             self.waits.append(timeout)
             self.healthy, self.broken = True, False  # VPN сменил сервер
+            self.current = SimpleNamespace(fingerprint="replacement", api_reachable=True)
             return True
 
     fake = FakeVpn()
@@ -431,7 +565,9 @@ def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch
 
             class Pending:
                 async def __aenter__(self_inner):
-                    if model == "gemini-3.8-flash":
+                    if kwargs["proxy"] is None:
+                        return _FakeResponse(400, {"error": {"message": "User location is not supported"}})
+                    if fake.current.fingerprint == "initial":
                         raise aiohttp.ClientConnectionError("server disconnected")
                     return _FakeResponse(*_ok(f"ответ {model}"))
 
@@ -443,12 +579,11 @@ def test_important_reply_waits_for_vpn_and_still_gets_a_strong_model(monkeypatch
     chain = [
         Provider(name="gemini", url="u", api_key="k", model="gemini-3.8-flash", proxy=vpn_url, scarce=True),
         Provider(name="gemini", url="u", api_key="k", model="gemini-3.7-flash", proxy=vpn_url, scarce=True),
-        Provider(name="groq", url="u", api_key="k", model="oss", proxy=vpn_url),
     ]
     client = llm.LLMClient(chain)
     client._session = Session()
     reply = asyncio.run(client.complete("s", "u"))
-    assert reply.model == "gemini:gemini-3.7-flash" and "oss" not in calls
+    assert reply.model == "gemini:gemini-3.8-flash"
     assert fake.waits == [min(config.LLM_VPN_WAIT, 3)]
 
 
@@ -491,7 +626,7 @@ def test_slow_provider_leaves_time_for_fallback(monkeypatch):
         try:
             reply = await client.complete("s", "u")
             assert reply.model == "b"
-            assert client._blocked_until["slow:a"] > 0
+            assert "slow:a" not in client._blocked_until  # следующий запрос может застать сеть живой
         finally:
             await client.close()
     asyncio.run(run())
@@ -678,7 +813,7 @@ def test_external_proxy_region_refusal_leaves_builtin_vpn_usable(monkeypatch):
     monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
     chain = [Provider("gemini", "u", "k", "a", proxy="external"), provider("other", "b")]
     client = llm.LLMClient(chain)
-    client._session = _FakeSession([(403, {"message": "not available in your country"}), _ok("ok")])
+    client._session = _FakeSession([(403, {"message": "not available in your country"})] * 2 + [_ok("ok")])
     assert asyncio.run(client.complete("s", "u")).model == "other:b"
     assert failures == []
 
@@ -724,7 +859,7 @@ def test_slow_generation_triggers_vpn_recheck_without_blacklisting(monkeypatch, 
     import llm
 
     reports = []
-    vpn = SimpleNamespace(healthy=True, current=object(), report_failure=lambda **reason: reports.append(reason))
+    vpn = SimpleNamespace(healthy=True, current=SimpleNamespace(fingerprint="current", api_reachable=True), report_failure=lambda **reason: reports.append(reason))
     monkeypatch.setattr(llm, "VPN_CLIENT", vpn)
     monkeypatch.setattr(config, "VPN_PROXY_URL", "builtin")
     monkeypatch.setattr(config, "LLM_PROVIDER_TIMEOUT", 0.01)
