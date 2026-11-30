@@ -328,3 +328,51 @@ def test_clear_plain_name_lists_keep_both_recipients(conversation, targets):
     c = conversation
     asyncio.run(c.dispatch(f"Олег, переведи {targets} в запас."))
     assert c.saved()["22"]["sub"] == [3, 4]
+
+
+def test_tagged_request_with_commentary_is_executed(conversation):
+    # Со скриншота: тег, мат и пояснение вокруг просьбы — просьба понятна, уточнять нечего.
+    c = conversation
+    asyncio.run(c.dispatch("олег <@4> ебаного запиши в основной состав он овощ не может кнопку нажать",
+                           mentions=[c.people[3]]))
+    assert 4 in c.saved()["22"]["in"] and "@" not in c.replies[-1]
+
+
+@pytest.mark.parametrize("text", [
+    "олег запиши меня в состав вместо <@4>",
+    "олег не переводи <@4> в запас, он сам",
+    "олег запиши <@4> в состав, а то он в запасе",
+    "олег запиши <@4> в состав и убери Seva",
+])
+def test_commentary_that_changes_the_request_still_asks(conversation, text):
+    c = conversation
+    before = c.saved()
+    asyncio.run(c.dispatch(text, mentions=[c.people[3]]))
+    assert c.saved() == before and "@" in c.replies[-1]
+
+
+def test_answering_who_with_a_tag_finishes_the_request(conversation):
+    c = conversation
+
+    async def scenario():
+        await c.dispatch("Олег, переведи Twin в основной состав", event_id=31)
+        assert "Кого именно" in c.replies[-1]
+        # Чужой тег не доделывает чужую просьбу.
+        await c.dispatch("<@4>", mentions=[c.people[3]], author=2, event_id=32)
+        assert 4 not in c.saved()["22"]["in"]
+        await c.dispatch("<@4>", mentions=[c.people[3]], event_id=33)
+        assert 4 in c.saved()["22"]["in"]
+        # Второй раз тот же тег — уже обычное сообщение.
+        await c.dispatch("<@3>", mentions=[c.people[2]], event_id=34)
+        assert 3 not in c.saved()["22"]["in"]
+
+    asyncio.run(scenario())
+
+
+def test_echoed_chat_transcript_is_not_sent():
+    echo = ("Føxý (Дениска): ЧТОООО Føxý (Дениска): АХХААХ FruzyPore (Гера): У олега шиза началась "
+            "Олег (ты): Костяныч в основном составе, а ты в запасе.")
+    assert chat.pick_variant(json.dumps({"reply": echo}, ensure_ascii=False)) == \
+        "Костяныч в основном составе, а ты в запасе."
+    assert chat.pick_variant("Føxý: ЧТО FruzyPore (Гера): лол Дениска: ахах") is None
+    assert chat.pick_variant("Вывод: банить Ари. Сбор в 19:30.") == "Вывод: банить Ари. Сбор в 19:30."

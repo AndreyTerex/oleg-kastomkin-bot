@@ -134,6 +134,9 @@ PENDING_MAX_AGE = 180
 PENDING_LIMIT = 5
 # «Олег» отдельным сообщением, а вопрос следом: ждём продолжение от того же человека столько секунд.
 FOLLOWUP_WAIT = 6
+# Сколько ждать ответа тегом на «Кого именно?» по просьбе про состав.
+LOBBY_CLARIFY_SECONDS = 3 * 60
+CLARIFY_LINE = "Кого именно? Ответь @упоминанием игрока — сразу перенесу."
 # Сколько символов кроме имени должно быть, чтобы считать сообщение не просто зовом.
 BARE_CALL_MAX = 3
 # Нейросети временно не ответили на прямой зов — ещё одна попытка через столько секунд.
@@ -280,6 +283,8 @@ class Chat(commands.Cog):
                 except DISCORD_REQUEST_ERRORS:
                     log.debug("Исходная реплика %s недоступна", reference.message_id)
 
+        if await self.finish_lobby_request(message):
+            return
         called = self.is_called(message)
         waiting = state.waiting_for_question.pop(message.author.id, None) if called or reference is None else None
         if waiting is not None:
@@ -766,9 +771,45 @@ class Chat(commands.Cog):
         if request is None:
             return False
         if request.ambiguous:
-            await self.say(message, "Кого именно? Укажи игрока через @упоминание.")
+            await self.ask_who(message, request.status)
             return True
         await self.move_in_lobby(message, request.targets, request.status)
+        return True
+
+    def lobby_clarifications(self) -> dict[tuple[int, int], tuple[str, float]]:
+        if not hasattr(self, "_lobby_clarifications"):
+            self._lobby_clarifications = {}
+        return self._lobby_clarifications
+
+    def ask_who(self, message: discord.Message, status: str):
+        """Запоминаем, куда хотели перенести: следующий ответ одним тегом доделает просьбу."""
+        pending = self.lobby_clarifications()
+        now = time.monotonic()
+        for key, (_, asked) in list(pending.items()):
+            if now - asked > LOBBY_CLARIFY_SECONDS:
+                del pending[key]
+        pending[(message.channel.id, message.author.id)] = (status, now)
+        return self.say(message, CLARIFY_LINE)
+
+    async def finish_lobby_request(self, message: discord.Message) -> bool:
+        """«Кого именно?» → «@Костяныч»: выполняем отложенную просьбу про состав."""
+        pending = self.lobby_clarifications()
+        key = (message.channel.id, message.author.id)
+        if key not in pending or self.bot.get_cog("Lobby") is None:
+            return False
+        status, asked = pending[key]
+        if time.monotonic() - asked > LOBBY_CLARIFY_SECONDS:
+            del pending[key]
+            return False
+        if not lobby_requests.only_mentions(message, self.bot.user.id):
+            return False
+        del pending[key]
+        candidates = [m for m in message.guild.members if not m.bot]
+        targets = lobby_requests.explicit_mentions(message, self.bot.user.id, candidates)
+        if not targets:
+            await self.say(message, "Не нашла этого игрока на сервере.")
+            return True
+        await self.move_in_lobby(message, targets, status)
         return True
 
     async def run_action(self, message: discord.Message, action: llm_actions.Action) -> bool:
@@ -778,7 +819,10 @@ class Chat(commands.Cog):
         mentions = lobby_requests.explicit_mentions(message, self.bot.user.id, candidates)
         targets = llm_actions.resolve(action.who, message.author, mentions, candidates) if mentions is not None else []
         if not targets:
-            await self.say(message, "Кого именно? Укажи каждого игрока через @упоминание.")
+            if action.type == llm_actions.LOBBY:
+                await self.ask_who(message, llm_actions.LOBBY_TARGETS[action.to])
+            else:
+                await self.say(message, "Кого именно? Укажи каждого игрока через @упоминание.")
             return True
 
         if action.type == llm_actions.LOBBY:
@@ -1421,26 +1465,44 @@ def pick_variant(text: str, *, allow_skip: bool = False, avoid_openings: set[str
         reply = data["reply"]
         if not isinstance(reply, str):
             return None
-        reply = reply.strip()
-        return reply if reply and acceptable_reply(reply) else None
+        return usable_reply(reply)
     if data is not None and isinstance(data.get("variants"), list):
-        variants = [v.strip() for v in data["variants"] if isinstance(v, str) and v.strip()]
-        if not variants:
-            return None
+        variants = [v for v in data["variants"] if isinstance(v, str)]
         best = data.get("best", 0)
         index = best if isinstance(best, int) and 0 <= best < len(variants) else 0
-        ordered = [variants[index]] + [v for i, v in enumerate(variants) if i != index]
-        # Лучший вариант с матом или иероглифами заменяем первым чистым из оставшихся.
-        clean = [candidate for candidate in ordered if acceptable_reply(candidate)]
+        ordered = ([variants[index]] if variants else []) + [v for i, v in enumerate(variants) if i != index]
+        # Лучший вариант с иероглифами или пересказом переписки заменяем первым чистым из оставшихся.
+        clean = [candidate for v in ordered if (candidate := usable_reply(v))]
         fresh = [candidate for candidate in clean if opening(candidate) not in avoid_openings]
         return (fresh or clean or [None])[0]
     if "{" in text:
         # Обрезанный или кривой JSON: достаём уже дописанные варианты, чтобы не терять ответ целиком.
-        salvaged = [v for v in salvage_variants(text) if acceptable_reply(v)]
+        salvaged = [candidate for v in salvage_variants(text) if (candidate := usable_reply(v))]
         fresh = [v for v in salvaged if opening(v) not in avoid_openings]
         return (fresh or salvaged or [None])[0]
-    text = text.strip()
-    return text if text and acceptable_reply(text) else None
+    return usable_reply(text)
+
+
+# Строка переписки в формате <chat>: «Ник: текст», «Ник ↪ Кому: текст». Время «19:30» не подходит — после
+# двоеточия нужен пробел.
+TRANSCRIPT_LABEL = re.compile(r"(?:^|(?<=[\s.!?…)»]))[^\s:<>][^:<>\n]{0,31}?(?:\s↪\s[^:<>\n]{1,32}?)?:\s")
+OWN_LABEL = re.compile(re.escape(OWN_NAME) + r"(?:\s↪\s[^:<>\n]{1,32}?)?:\s*", re.IGNORECASE)
+
+
+def strip_transcript(text: str) -> str | None:
+    """Модель иногда переписывает кусок <chat> вместе с ответом: «Føxý: ЧТО Гера: … Олег (ты): ответ».
+    Оставляем только реплику после последней метки Олега; пересказ переписки без неё — брак (None)."""
+    own = list(OWN_LABEL.finditer(text))
+    if own:
+        text = text[own[-1].end():]
+    if len(TRANSCRIPT_LABEL.findall(text)) >= 3:
+        return None
+    return text.strip()
+
+
+def usable_reply(text: str) -> str | None:
+    reply = strip_transcript(text.strip())
+    return reply if reply and acceptable_reply(reply) else None
 
 
 def salvage_variants(text: str) -> list[str]:
