@@ -21,6 +21,7 @@ def test_offline_scores_stay_grounded_and_change_the_actual_sounds(phrase, ancho
         assert len(set(score)) == len(score)
         assert all(set(score) != set(other) for other in recent)
         recent.append(score)
+    assert len({score[0] for score in recent}) >= 3
 
 
 def test_model_can_invent_scene_for_unfamiliar_phrase():

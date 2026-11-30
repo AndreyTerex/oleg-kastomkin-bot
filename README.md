@@ -288,7 +288,7 @@ VPN соединение с Discord на секунды рвётся, и наж�
 
 1. **Developer Portal → Bot → Reset Token** — получите свежий токен и никому его не показывайте.
 2. Там же включите привилегированный интент **Server Members Intent**.
-   Если настроен хотя бы один провайдер чата, там же включите **Message Content Intent**.
+   Для чата и 🎙️ «Звукача» там же включите **Message Content Intent**. Он нужен для чтения реплики и при локальном подборе шумов.
 3. **OAuth2 → URL Generator**: scopes `bot` + `applications.commands`, права бота:
    - Manage Roles — выдача ролей линий;
    - Send Messages, Embed Links — публикация панелей;

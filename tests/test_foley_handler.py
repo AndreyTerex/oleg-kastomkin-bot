@@ -40,14 +40,17 @@ def scene(tmp_path, monkeypatch):
                            message=message, payload=payload, render=render, plan=plan, foley=foley)
 
 
-def test_sends_one_quiet_attachment_renders_off_loop_and_remembers_across_restart(scene):
+def test_sends_one_quiet_attachment_renders_off_loop_and_remembers_across_restart(scene, caplog):
     s = scene
     main_thread = get_ident()
     def render(*args):
         assert get_ident() != main_thread
         return b"RIFFtest"
     s.render.side_effect = render
-    asyncio.run(s.cog.on_raw_reaction_add(s.payload))
+    with caplog.at_level("INFO", logger="cogs.foley"):
+        asyncio.run(s.cog.on_raw_reaction_add(s.payload))
+    assert f"Отправлена WAV-озвучка сообщения {s.message.id}" in caplog.text
+    assert s.message.content not in caplog.text
     kwargs = s.message.reply.await_args.kwargs
     assert kwargs["file"].filename.endswith(".wav")
     assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
@@ -163,6 +166,8 @@ def test_concurrent_scenes_see_delivered_cues_and_history_is_bounded(scene, monk
             second = asyncio.create_task(s.cog.on_raw_reaction_add(other))
             await asyncio.sleep(0)
             assert s.plan.await_count == 1
+            messages[14] = Mock(id=14, content="Новый текст в очереди", author=s.message.author,
+                                webhook_id=None, reply=AsyncMock())
         finally:
             release.set()
             await first
@@ -170,7 +175,7 @@ def test_concurrent_scenes_see_delivered_cues_and_history_is_bounded(scene, monk
         other.message_id = 15
         await s.cog.on_raw_reaction_add(other)
     asyncio.run(run())
-    assert s.plan.await_args_list[1].args[1] == [("footsteps", "keys", "bell")]
+    assert s.plan.await_args_list[1].args == ("Новый текст в очереди", [("footsteps", "keys", "bell")])
     s.chat.store.load()
     assert [row["id"] for row in s.chat.store.data[s.foley.HISTORY_KEY]["10"]] == [14, 15]
 
@@ -185,3 +190,42 @@ def test_fetches_uncached_channel_and_checks_its_guild(scene):
     s.channel.guild = s.guild
     asyncio.run(s.cog.on_raw_reaction_add(s.payload))
     s.message.reply.assert_awaited_once()
+
+
+def test_text_edited_during_render_gets_new_sound_and_only_delivered_cues_are_saved(scene):
+    s = scene
+    edited = Mock(id=s.message.id, content="Зазвонил телефон", author=s.message.author,
+                  webhook_id=None, reply=s.message.reply)
+    s.channel.fetch_message.side_effect = [s.message, edited, edited]
+    s.plan.side_effect = [("keys", "bell", "click"), ("phone", "squeak", "thud")]
+    s.render.side_effect = [b"old scene", b"new scene"]
+    delivered = []
+    async def capture(file, **kwargs):
+        delivered.append(file.fp.read())
+    s.message.reply.side_effect = capture
+    asyncio.run(s.cog.on_raw_reaction_add(s.payload))
+    assert [call.args[0] for call in s.plan.await_args_list] == [s.message.content, edited.content]
+    assert delivered == [b"new scene"]
+    assert s.chat.store.load()[s.foley.HISTORY_KEY]["10"][0]["cues"] == ["phone", "squeak", "thud"]
+
+
+@pytest.mark.parametrize("change", ["edited_twice", "deleted", "empty", "optout"])
+def test_undeliverable_draft_leaves_no_reply_or_history(scene, change):
+    s = scene
+    reads = 0
+    async def fetch(message_id):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return s.message
+        if change == "deleted":
+            raise discord.NotFound(Mock(status=404, reason="deleted"), "unknown message")
+        if change == "optout":
+            s.chat.opted_out.return_value = True
+        content = "" if change == "empty" else f"Новая версия {reads}"
+        return Mock(id=message_id, content=content, author=s.message.author, webhook_id=None, reply=s.message.reply)
+    s.channel.fetch_message.side_effect = fetch
+    asyncio.run(s.cog.on_raw_reaction_add(s.payload))
+    s.message.reply.assert_not_awaited()
+    assert s.plan.await_count == (2 if change == "edited_twice" else 1)
+    assert not s.chat.store.data.get(s.foley.HISTORY_KEY)

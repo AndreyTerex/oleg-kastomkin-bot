@@ -59,18 +59,26 @@ def _local_scene(text, recent, rng):
         # Human-scale reaction shots for abstract lines, with a different delivery for a question.
         props = ("click paper cricket phone bell modem squeak".split() if "?" in text else
                  "footsteps chair fabric paper thud applause cricket pop".split())
-    used = {frozenset(score) for score in recent}
+    last_used = {frozenset(score): i for i, score in enumerate(recent)}
     recent_endings = [score[-1] for score in recent[-3:] if score]
+    recent_starts = [score[0] for score in recent[-2:] if score]
     recent_sounds = {cue for score in recent[-2:] for cue in score}
 
     def penalty(score):
-        return (frozenset(score) in used, score[-1] in recent_endings, len(set(score) & recent_sounds))
+        return (last_used.get(frozenset(score), -1), score[-1] in recent_endings,
+                score[0] in recent_starts, len(set(score) & recent_sounds))
 
     selected = anchors[:2]
     extras = [cue for cue in dict.fromkeys(anchors[2:] + props) if cue not in selected]
     rng.shuffle(extras)
-    proposals = [tuple(selected) + extra for length in (3, 4)
-                 for extra in combinations(extras, length - len(selected))]
+    proposals = []
+    for length in (3, 4):
+        for extra in combinations(extras, length - len(selected)):
+            scene = tuple(selected) + extra
+            proposals.append(scene)
+            # Let the listener hear a nearby prop before the object named in the line.
+            if selected and extra:
+                proposals.append((extra[0],) + tuple(selected) + extra[1:])
     rng.shuffle(proposals)
     return min(proposals, key=penalty)
 
