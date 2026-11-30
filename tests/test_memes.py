@@ -65,7 +65,7 @@ def _setup(monkeypatch, *, reply_text=None, opted_out=(), raise_llm=False):
         text = reply_text or json.dumps({"format": "demotivator", "picture": "Гера", "top": "Потный",
                                          "bottom": "Опять трайхардит в кастомке"}, ensure_ascii=False)
         assert kwargs["validate"](text)
-        return NS(text=text)
+        return NS(text=text, model="fixture")
 
     chat = NS(client=NS(enabled=True, complete=complete), opted_out=lambda uid: uid in opted_out,
               is_quiet=lambda cid: False, mode_for=lambda ch: "called",
@@ -75,6 +75,7 @@ def _setup(monkeypatch, *, reply_text=None, opted_out=(), raise_llm=False):
     bot = NS(get_cog=lambda name: chat if name == "Chat" else None)
     cog = Memes(bot)
     monkeypatch.setattr(cog_module, "_avatar", AsyncMock(return_value=None))
+    monkeypatch.setattr(cog_module.POOL, "all", AsyncMock(return_value=[]))
     return cog, channel, hera, toks, prompts
 
 
@@ -140,3 +141,67 @@ def test_long_captions_are_cut_on_a_word_boundary():
     quote = memes.parse_plan(json.dumps({"format": "quote", "picture": "Гера", "top": "мысль " * 30},
                                         ensure_ascii=False))
     assert len(quote.top) > memes.MAX_TOP and quote.top.endswith("мысль…")
+
+
+@pytest.mark.parametrize("top", ["Я — хостЋ ФØxŷ, твои просьбы для меня как якорь", "Что изобразить? Спасибо за оперативность!",
+                                 "Гера █ опять"])
+def test_junk_captions_are_rejected(top):
+    assert memes.parse_plan(json.dumps({"format": "quote", "picture": "Гера", "top": top}, ensure_ascii=False)) is None
+
+
+@pytest.mark.parametrize("text", ["олег про меня мем сделай", "Олег, мем про Костю", "олег сделай мем про банан и костю",
+                                  "Олег сделай мем про человека у которого самый низкий винрейт в кастомках"])
+def test_requests_find_the_right_person(monkeypatch, text):
+    cog, channel, hera, toks, prompts = _setup(monkeypatch)
+    chat = cog.bot.get_cog("Chat")
+    records = {5: NS(games=24, winrate=0.71, describe=lambda: "24 игры, 71%"),
+               6: NS(games=30, winrate=0.43, describe=lambda: "30 игр, 43%")}
+    chat.player_stats = lambda gid, uid: records.get(uid)
+
+    async def run():
+        message = _message(channel, toks, text)
+        assert await cog.maybe_chat_meme(message, called=True)
+        await asyncio.gather(*cog.pending)
+        assert "Мем заказали про Костяныч (Токс)" in prompts[0]
+
+    asyncio.run(run())
+
+
+def test_unknown_picture_falls_back_to_the_requested_person(monkeypatch):
+    plan = json.dumps({"format": "versus", "picture": "трон топа", "picture2": "тапок",
+                       "top": "Мечтает о троне топа", "bottom": "Играет на тапке"}, ensure_ascii=False)
+    cog, channel, hera, toks, prompts = _setup(monkeypatch, reply_text=plan)
+    avatars = []
+
+    async def avatar(member):
+        avatars.append(member.id)
+        return None
+    monkeypatch.setattr(cog_module, "_avatar", avatar)
+    monkeypatch.setattr(cog, "_random_champion", AsyncMock(return_value=(None, "")))
+    monkeypatch.setattr(cog_module.POOL, "all", AsyncMock(return_value=[]))
+
+    async def run():
+        message = _message(channel, hera, "Олег, сделай мем про Костяныча")
+        assert await cog.maybe_chat_meme(message, called=True)
+        await asyncio.gather(*cog.pending)
+        assert avatars[0] == 6
+
+    asyncio.run(run())
+
+
+def test_busy_request_gets_an_answer_instead_of_silence(monkeypatch):
+    cog, channel, hera, toks, prompts = _setup(monkeypatch)
+    cog.busy.add(channel.id)
+    message = _message(channel, hera, "Олег, кинь мем")
+    assert asyncio.run(cog.maybe_chat_meme(message, called=True))
+    assert message.reply.await_args.args[0] == cog_module.BUSY_LINE
+
+
+@pytest.mark.parametrize("top,bottom,copied", [
+    ("Элитный киберспорт", "Новое", True),
+    ("Элитный мейн", "Разнёс друзей, даже LP не дают", True),
+    ("Гера и его 71%", "Кастомка — не Worlds, а он не в курсе", False),
+])
+def test_copied_prompt_examples_are_rejected(top, bottom, copied):
+    plan = {"format": "demotivator", "picture": "Ясуо", "top": top, "bottom": bottom}
+    assert (memes.parse_plan(json.dumps(plan, ensure_ascii=False)) is None) is copied

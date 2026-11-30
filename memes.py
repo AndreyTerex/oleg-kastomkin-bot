@@ -27,6 +27,20 @@ _FONT_FILES = {
     "serif_italic": ("DejaVuSerif-Italic.ttf", "DejaVuSerif.ttf", "timesi.ttf"),
 }
 
+SYSTEM = (
+    "Ты делаешь мемы для дружеского Discord-сервера по League of Legends, где играют кастомки ради кайфа. "
+    "Пишешь по-русски, коротко и смешно, как в пабликах с демотиваторами. Шутишь про конкретного человека "
+    "и конкретный факт из данных, по-доброму или с лёгким подколом. Не пишешь от своего лица, не обращаешься "
+    "к читателю, не задаёшь вопросов, не объясняешь шутку. Отвечаешь только JSON.\n"
+    "Примеры ниже показывают только форму — их слова и шутки не повторяй, придумай своё по данным:\n"
+    '{"hook": "Гера хвастается 12/1 на Ясуо в кастомке", "format": "demotivator", "picture": "Ясуо", '
+    '"top": "Элитный киберспорт", "bottom": "Разнёс друзей в игре, где даже LP не дают"}\n'
+    '{"hook": "Костяныч опять не нажал «Играю»", "format": "versus", "picture": "Костяныч", "picture2": "Тимо", '
+    '"top": "Как я записался на кастомку", "bottom": "Как кнопка увидела мой палец"}\n'
+    '{"hook": "у Андроеда винрейт 41%", "format": "quote", "picture": "Андроед", '
+    '"top": "Я не проигрываю. Я даю другим шанс почувствовать себя Faker’ом"}'
+)
+
 PLAN_TASK = (
     "Сделай мем про этот чат. Выбери один формат:\n"
     "- demotivator — демотиватор: картинка в чёрной рамке, top — короткий заголовок (2–4 слова), "
@@ -64,6 +78,8 @@ def _clean(value, limit: int) -> str:
     text = re.sub(r"<@[!&]?\d+>|@(everyone|here)", "", text).strip()
     if len(text) > limit:
         text = text[:limit].rsplit(" ", 1)[0].rstrip(",;:—- ") + "…"
+    if text.count("«") > text.count("»"):
+        text += "»"  # «Нажал «Играю» — модель часто теряет закрывающую кавычку
     return text
 
 
@@ -88,7 +104,31 @@ def parse_plan(raw) -> Plan | None:
         return None
     if plan.format in ("demotivator", "macro") and not plan.bottom:
         return None
+    if any(_junk(text) for text in (plan.top, plan.bottom)):
+        return None
+    if any(text and _example_copy(text) for text in (plan.top, plan.bottom)):
+        return None  # переписал пример из промпта вместо своей шутки
     return plan
+
+
+# Слабые модели иногда пишут мусор: странные буквы («хостЋ»), маски «█», обращения к заказчику и вопросы.
+_ODD_CHARS = re.compile(r"[^\w\s.,!?…:;—–\-«»\"'’()%/+№#&=~*]|[ЂЃЉЊЋЌЎЏђѓљњћќўџ]")
+_META = re.compile(r"что изобразить|спасибо за|оперативн|твои просьбы|как (?:ии|бот|модель)|не могу (?:сделать|нарисовать)|"
+                   r"я начала с|вот (?:мем|ваш мем)|держи мем", re.IGNORECASE)
+
+
+_EXAMPLE_WORDS = [set(re.findall(r"\w{4,}", line.casefold()))
+                  for line in re.findall(r'"(?:top|bottom)": "([^"]+)"', SYSTEM)]
+
+
+def _example_copy(text: str) -> bool:
+    """Подпись почти целиком из слов одного примера («Элитный киберспорт», «Разнёс друзей… LP не дают»)."""
+    words = set(re.findall(r"\w{4,}", text.casefold()))
+    return any(len(words & example) >= max(2, len(example) * 2 // 3) for example in _EXAMPLE_WORDS)
+
+
+def _junk(text: str) -> bool:
+    return bool(text) and (bool(_ODD_CHARS.search(text)) or bool(_META.search(text)) or text.count("?") > 1)
 
 
 # --- отрисовка ----------------------------------------------------------------

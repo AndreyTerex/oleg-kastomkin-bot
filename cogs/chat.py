@@ -1674,9 +1674,17 @@ def replied_author(message: discord.Message, me: discord.abc.User) -> str | None
     return OWN_NAME if quoted.author.id == me.id else one_line(quoted.author.display_name)
 
 
+# Слабая модель иногда пересказывает свои инструкции («упс, я начала с «а ещё…»») или вставляет маски «█».
+INSTRUCTION_LEAK = re.compile(
+    r"█|я начала с|я начал с|начала с «|по инструкции|в <(?:task|chat|context|question|memory)>|"
+    r"(?:приём|настроение|тактика) [«\"]|как языковая модель|не могу ответить на это",
+    re.IGNORECASE,
+)
+
+
 def acceptable_reply(text: str) -> bool:
-    """Бракуем корейские буквы и иероглифы: модели иногда вставляют «탑» вместо «топ»."""
-    return not FOREIGN_SCRIPT.search(text)
+    """Бракуем иероглифы («탑» вместо «топ»), маски «█» и пересказ собственных инструкций."""
+    return not FOREIGN_SCRIPT.search(text) and not INSTRUCTION_LEAK.search(text)
 
 
 def strip_leading_name(text: str, member) -> str:

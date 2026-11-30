@@ -376,3 +376,9 @@ def test_echoed_chat_transcript_is_not_sent():
         "Костяныч в основном составе, а ты в запасе."
     assert chat.pick_variant("Føxý: ЧТО FruzyPore (Гера): лол Дениска: ахах") is None
     assert chat.pick_variant("Вывод: банить Ари. Сбор в 19:30.") == "Вывод: банить Ари. Сбор в 19:30."
+
+
+def test_leaked_instructions_and_masks_are_not_sent():
+    assert chat.pick_variant('{"reply": "ну вот █ Упс, я начала с «а ещё…», так что тут только Гера"}') is None
+    assert chat.pick_variant('{"variants": ["Упс, я начала с «а ещё…»", "Гера, держи винрейт"], "best": 0}') == \
+        "Гера, держи винрейт"
