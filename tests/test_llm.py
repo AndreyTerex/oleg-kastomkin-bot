@@ -966,3 +966,120 @@ def test_slow_generation_triggers_vpn_recheck_without_blacklisting(monkeypatch, 
     client._session = SlowSession([_ok("ok")])
     assert asyncio.run(client.complete("s", "u")).model == "other:b"
     assert reports == [{}]
+
+
+_REGION = (400, {"error": {"message": "User location is not supported"}})
+
+
+def _route_client(monkeypatch, proxy):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import config
+    import llm
+
+    monkeypatch.setattr(config, "VPN_PROXY_URL", "http://127.0.0.1:10809")
+    monkeypatch.setattr(llm, "VPN_CLIENT", SimpleNamespace(current=None, healthy=False, started=False))
+    clock = Mock(wraps=llm.time)
+    clock.monotonic.return_value = 1000.0
+    clock.time.return_value = 1_000_000.0
+    monkeypatch.setattr(llm, "time", clock)
+    client = llm.LLMClient([Provider("a", "a", "fake", "model", proxy=proxy)])
+    client._session = _RouteSession()
+    return client, client._session, clock
+
+
+def test_region_block_without_bypass_is_not_asked_on_every_reply(monkeypatch):
+    import asyncio
+
+    import pytest
+
+    import llm
+
+    client, session, clock = _route_client(monkeypatch, None)
+    session.responses["a", None] = _REGION
+
+    async def run():
+        for _ in range(2):
+            with pytest.raises(llm.LLMUnavailable):
+                await client.complete("s", "u")
+        assert session.calls == [("a", None)]  # второй раз — без запроса: из этой страны не пустят
+        clock.monotonic.return_value += llm.REGION_RECHECK_SECONDS + 1
+        session.responses.clear()
+        assert (await client.complete("s", "u")).text == "ответ"
+        assert session.calls == [("a", None), ("a", None)]
+
+    asyncio.run(run())
+
+
+def test_region_block_with_proxy_goes_straight_to_proxy(monkeypatch):
+    import asyncio
+
+    import llm
+
+    proxy = "http://proxy.invalid:8123"
+    client, session, clock = _route_client(monkeypatch, proxy)
+    session.responses["a", None] = _REGION
+
+    async def run():
+        assert (await client.complete("s", "u")).text == "ответ"
+        assert session.calls == [("a", None), ("a", proxy)]
+        # Через несколько минут (запомненный обход уже истёк) прямой путь всё равно не пробуем.
+        clock.monotonic.return_value += 5 * 60
+        assert (await client.complete("s", "u")).text == "ответ"
+        assert session.calls[2:] == [("a", proxy)]
+
+    asyncio.run(run())
+
+
+def test_direct_recheck_backs_off_while_direct_keeps_failing(monkeypatch):
+    import asyncio
+
+    import llm
+
+    proxy = "http://proxy.invalid:8123"
+    client, session, clock = _route_client(monkeypatch, proxy)
+    session.fail.add(("a", None))
+
+    async def run():
+        await client.complete("s", "u")  # прямой не ответил, выручил прокси: перепроверка через минуту
+        clock.monotonic.return_value += llm.DIRECT_RECHECK_SECONDS + 1
+        await client.complete("s", "u")  # снова не ответил — теперь перепроверка через две минуты
+        assert session.calls == [("a", None), ("a", proxy), ("a", None), ("a", proxy)]
+        clock.monotonic.return_value += llm.DIRECT_RECHECK_SECONDS + 1
+        await client.complete("s", "u")
+        assert session.calls[-1] == ("a", proxy)  # прямой не дёргаем
+        clock.monotonic.return_value += llm.DIRECT_RECHECK_SECONDS
+        session.fail.clear()
+        await client.complete("s", "u")
+        assert session.calls[-1] == ("a", None)  # прямой ожил — дальше снова напрямую
+        assert not client._direct_strikes
+
+    asyncio.run(run())
+
+
+def test_model_stalling_twice_in_a_row_is_paused_briefly(monkeypatch):
+    import asyncio
+
+    import pytest
+
+    import llm
+
+    client, session, clock = _route_client(monkeypatch, None)
+    session.fail.add(("a", None))
+
+    async def run():
+        for _ in range(2):
+            with pytest.raises(llm.LLMUnavailable):
+                await client.complete("s", "u")
+        assert len(session.calls) == 2
+        assert client._blocked_until["a:model"] == clock.time.return_value + llm.STALL_PAUSE
+        with pytest.raises(llm.LLMUnavailable):
+            await client.complete("s", "u")
+        assert len(session.calls) == 2  # на паузе — не ждём её таймаута
+        clock.time.return_value += llm.STALL_PAUSE + 1
+        session.fail.clear()
+        assert (await client.complete("s", "u")).text == "ответ"
+        assert not client._stalls
+
+    asyncio.run(run())

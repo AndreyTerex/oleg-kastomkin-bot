@@ -32,8 +32,18 @@ AGENTROUTER_URL = "https://agentrouter.org/v1/chat/completions"
 
 # HTTP 402 — кончились бесплатные кредиты (Hugging Face даёт $0.10 в месяц). Проверяем раз в несколько часов.
 QUOTA_PAUSE = 6 * 3600.0
-# После успешного обхода сетевого сбоя один раз в минуту снова проверяем прямой маршрут.
+# После успешного обхода сетевого сбоя снова проверяем прямой маршрут: сначала через минуту, а если он
+# раз за разом не работает — всё реже (вдвое), но не реже DIRECT_RECHECK_MAX. Иначе почти каждая реплика
+# Олега (люди пишут реже раза в минуту) сначала ждала бы отказа прямого пути.
 DIRECT_RECHECK_SECONDS = 60.0
+DIRECT_RECHECK_MAX = 30 * 60.0
+# Провайдер не пускает из этой страны напрямую (Gemini из России) — столько не пробуем прямой путь вовсе.
+REGION_RECHECK_SECONDS = 30 * 60.0
+# Модель зависает несколько запросов подряд — короткая пауза, растущая вдвое (до STALL_PAUSE_MAX).
+# Одиночный таймаут паузы не даёт: следующий запрос может застать сеть живой.
+STALL_STRIKES = 2
+STALL_PAUSE = 60.0
+STALL_PAUSE_MAX = 10 * 60.0
 
 
 def decode_json_reply(text: str):
@@ -390,6 +400,12 @@ class LLMClient:
         self._blocked_until: dict[str, float] = {}
         self._blocked_daily: dict[str, bool] = {}
         self._working_proxy: dict[str, tuple[str, str | None, float]] = {}
+        # Сколько раз подряд прямой путь провайдера не работал, а обходной выручил (для паузы перепроверки).
+        self._direct_strikes: dict[str, int] = {}
+        # До какого момента (monotonic) провайдер не пускает напрямую из этой страны.
+        self._direct_region_until: dict[str, float] = {}
+        # Сколько запросов подряд модель зависала (таймаут) — по label.
+        self._stalls: dict[str, int] = {}
         # Сколько запросов к каждой модели за сегодня — для /oleg-status (JsonStore, переживает перезапуски).
         self.usage_store = usage_store
 
@@ -515,8 +531,18 @@ class LLMClient:
                 continue
             tried_backends.add(provider.name)
             first = self._preferred_proxy(provider)
+            skip_direct = first is None and self._direct_region_until.get(provider.name, 0) > time.monotonic()
+            if skip_direct:
+                # Напрямую недавно отказали по стране — сразу идём обходным путём, не тратя запрос.
+                failed_routes.add((provider.name, None, None))
+                first = proxy_for(provider)
+                if first is None:
+                    if provider.proxy and provider.proxy == config.VPN_PROXY_URL:
+                        waiting_for_route.append(provider)
+                    continue
             result = await self._try_route(provider, first, system, user, temperature, validate, errors, failed_routes,
-                                           timeout=attempt.deadline - loop.time(), direct_fallback=first is not None)
+                                           timeout=attempt.deadline - loop.time(),
+                                           direct_fallback=first is not None and not skip_direct)
             if result in (_ROUTE_FAILED, _REGION_BLOCKED):
                 fallback = None if first else proxy_for(provider)
                 if first or fallback:
@@ -576,6 +602,17 @@ class LLMClient:
             )
         raise LLMUnavailable(last_error)
 
+    def _note_stall(self, provider: Provider) -> None:
+        """Модель снова не уложилась в срок: со второго раза подряд — пауза, растущая вдвое."""
+        stalls = self._stalls.get(provider.label, 0) + 1
+        self._stalls[provider.label] = stalls
+        if stalls < STALL_STRIKES:
+            return
+        pause = min(STALL_PAUSE * 2 ** (stalls - STALL_STRIKES), STALL_PAUSE_MAX)
+        self._blocked_until[provider.label] = time.time() + pause
+        self._blocked_daily[provider.label] = False
+        log.warning("%s зависает %d раз подряд — пропускаем её %.0f с", provider.label, stalls, pause)
+
     async def _try_route(self, provider, proxy, system, user, temperature, validate, errors, failed_routes,
                          *, timeout=None, direct_fallback=False):
         managed = bool(proxy and proxy == config.VPN_PROXY_URL)
@@ -597,6 +634,10 @@ class LLMClient:
                     VPN_CLIENT.report_failure()
                 elif isinstance(error, aiohttp.ClientConnectionError):
                     VPN_CLIENT.report_failure(connection=True)
+            if isinstance(error, TimeoutError) and ("stall", provider.label) not in failed_routes:
+                # Зависание считаем раз за запрос: оба пути одной модели в одном запросе — один «страйк».
+                failed_routes.add(("stall", provider.label))
+                self._note_stall(provider)
             errors.append(f"{provider.label}: {type(error).__name__}")
             result = _ROUTE_FAILED
         else:
@@ -604,14 +645,23 @@ class LLMClient:
                 failed_routes.add(route)
                 errors.append(f"{provider.label}: маршрут недоступен")
         if isinstance(result, Reply):
+            self._stalls.pop(provider.label, None)
             if not proxy:
                 self._working_proxy.pop(provider.name, None)
+                self._direct_strikes.pop(provider.name, None)
+                self._direct_region_until.pop(provider.name, None)
             elif (provider.name, None, None) in failed_routes and (not managed or active is VPN_CLIENT.current):
-                self._working_proxy[provider.name] = (proxy, route[2], time.monotonic() + DIRECT_RECHECK_SECONDS)
+                strikes = self._direct_strikes.get(provider.name, 0) + 1
+                self._direct_strikes[provider.name] = strikes
+                recheck = min(DIRECT_RECHECK_SECONDS * 2 ** (strikes - 1), DIRECT_RECHECK_MAX)
+                self._working_proxy[provider.name] = (proxy, route[2], time.monotonic() + recheck)
         elif result == _REGION_BLOCKED:
             failed_routes.add(route)
             if managed and active is VPN_CLIENT.current:
                 VPN_CLIENT.report_failure(region=True)
+            elif not proxy:
+                # Отказ по стране не случаен: прямой путь не пробуем полчаса, VPN (если есть) пойдёт сразу.
+                self._direct_region_until[provider.name] = time.monotonic() + REGION_RECHECK_SECONDS
             errors.append(f"{provider.name}: недоступен из этой страны")
         if proxy and route in failed_routes:
             saved = self._working_proxy.get(provider.name)
