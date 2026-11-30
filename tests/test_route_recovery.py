@@ -44,7 +44,7 @@ class Transport:
                 pass
 
             async def json(self, **kwargs):
-                return {"choices": [{"message": {"content": '{"variants":["Синяя сторона."]}'}}]}
+                return {"choices": [{"message": {"content": transport.response}}]}
 
         return Response()
 
@@ -59,9 +59,10 @@ def test_discord_chat_routes_and_role_button(monkeypatch, make_member, caplog):
     async def scenario():
         client = llm.LLMClient([llm.Provider("gemini", "https://provider.invalid", "fake", "flash", proxy=proxy)])
         transport = client._session = Transport()
-        bot = NS(user=NS(id=99))
+        bot = NS(user=NS(id=99), get_cog=lambda name: None)
         chat = Chat.__new__(Chat)
         chat.bot, chat.client = bot, client
+        chat.store = NS(data={}, save=AsyncMock())
         chat.channels = {}
         chat.sleep_until, chat.sleep_announced = 0, False
         chat.mode_for = lambda channel: MODE_CALLED
@@ -74,6 +75,7 @@ def test_discord_chat_routes_and_role_button(monkeypatch, make_member, caplog):
         cases = []
 
         async def question(i):
+            transport.response = f'Ответ для вопроса {i}.'
             seen = []
             start = time.monotonic()
 
@@ -98,12 +100,12 @@ def test_discord_chat_routes_and_role_button(monkeypatch, make_member, caplog):
             return seen
 
         transport.behavior = {None: "ok", proxy: "stall"}
-        assert await question(1) == ["Синяя сторона."]
+        assert await question(1) == ["Ответ для вопроса 1."]
         assert "от сообщения до отправки 2.00 с" in caplog.text
         assert transport.calls == [None]
 
         transport.behavior = {None: aiohttp.ClientConnectionError(), proxy: "ok"}
-        assert await question(2) == ["Синяя сторона."]
+        assert await question(2) == ["Ответ для вопроса 2."]
         assert transport.calls[-2:] == [None, proxy]
 
         transport.started.clear()
@@ -129,7 +131,7 @@ def test_discord_chat_routes_and_role_button(monkeypatch, make_member, caplog):
         assert len(fallback) == 1 and "связь" in fallback[0]
 
         transport.behavior = {None: "ok", proxy: "stall"}
-        assert await question(4) == ["Синяя сторона."]
+        assert await question(4) == ["Ответ для вопроса 4."]
         assert transport.calls[-1] is None
         for case in cases:
             print("chat", *case)

@@ -256,8 +256,11 @@ def slot_columns(members, target: int, heading: str) -> list[tuple[str, str]]:
         number = f"`{index + 1:>2}`" if total >= 10 else f"`{index + 1}`"
         if index < len(members):
             member = members[index]
-            badge = f" {lanes_badge(member)}".rstrip()
-            lines.append(f"{number} {member.mention}{badge}")
+            if member is None:
+                lines.append(f"{number} • *занято, участник не загружен*")
+            else:
+                badge = f" {lanes_badge(member)}".rstrip()
+                lines.append(f"{number} {member.mention}{badge}")
         else:
             lines.append(f"{number} ◦ *свободно*")
     if total <= SPLIT_AFTER:
@@ -419,18 +422,42 @@ class LobbyView(discord.ui.View):
             return
 
         await interaction.response.defer()
+        guild = interaction.guild
+        user_id = interaction.user.id
+        missing = []
+        if (status == STATUS_IN and record.get("stage", STAGE_SIGNUP) == STAGE_SIGNUP
+                and not record.get("teams") and user_id not in record[STATUS_IN]
+                and len(record[STATUS_IN]) >= record.get("target", config.TEAM_SIZE)):
+            missing = [member_id for member_id in record[STATUS_IN] if guild.get_member(member_id) is None][:100]
+
+        departed = []
+        if missing:
+            try:
+                members = await asyncio.wait_for(
+                    guild.query_members(limit=len(missing), user_ids=missing, cache=True), timeout=5
+                )
+            except (TimeoutError, discord.DiscordException):
+                log.warning("Не удалось сверить отсутствующих участников сбора через Discord")
+            else:
+                found = {member.id for member in members}
+                departed = [member_id for member_id in missing if member_id not in found]
+
         try:
             async with transaction(cog.store):
                 if cog.get_record(interaction.message.id) is not record or record.get("closed"):
                     raise RosterError("Сбор уже закрыт.")
-                changed, overflow, promoted = cog.apply_move(interaction.guild, record, [interaction.user.id], status)
+                departed = [member_id for member_id in departed
+                            if member_id in record[STATUS_IN] and guild.get_member(member_id) is None]
+                promoted = []
+                if departed:
+                    _, _, promoted = cog.apply_move(guild, record, departed, None)
+                _, overflow, newly_promoted = cog.apply_move(guild, record, [user_id], status)
+                promoted.extend(newly_promoted)
                 await cog.save()
         except RosterError as error:
             await respond(interaction, str(error))
             return
-        await interaction.edit_original_response(
-            embed=cog.build_embed(interaction.guild, record), view=LobbyView(record)
-        )
+        await interaction.edit_original_response(embed=cog.build_embed(guild, record), view=LobbyView(record))
         if overflow:
             await interaction.followup.send("Состав полон — ты в очереди. Освободится место, позову.", ephemeral=True)
         if promoted:
@@ -2392,8 +2419,11 @@ class Lobby(commands.Cog):
         if record.get("results"):
             lines.append(self.score_line(record))
 
-        going = len(self.signed_players(guild, record))
-        members_in = self.members_from_ids(guild, record[STATUS_IN])
+        if stage == STAGE_SIGNUP and not closed:
+            members_in = [guild.get_member(user_id) for user_id in record[STATUS_IN]]
+        else:
+            members_in = self.members_from_ids(guild, record[STATUS_IN])
+        going = len(members_in)
         subs = len(record[STATUS_SUB])
         captains = self.members_from_ids(guild, record.get("captains"))
         teams = [self.members_from_ids(guild, ids) for ids in (record.get("teams") or [])]

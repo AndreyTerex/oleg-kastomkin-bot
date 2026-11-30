@@ -11,7 +11,6 @@ import quiz
 
 def test_mixed_rounds_cover_all_topics_and_keep_working_offline(monkeypatch):
     cog = Quiz(None)
-    monkeypatch.setattr(cog, "catalog", AsyncMock(side_effect=TimeoutError))
 
     async def play():
         history = []
@@ -26,20 +25,19 @@ def test_mixed_rounds_cover_all_topics_and_keep_working_offline(monkeypatch):
     for start in (0, 5):
         assert {q.topic for q in rounds[start:start + 5]} == {"lol", "science", "games", "culture", "geography"}
     assert len({q.history_key for q in rounds}) == len(rounds)
-    assert all(q.hint and q.accepts(q.answer) for q in rounds)
+    assert all(q.hint and q.explanation and q.accepts(q.answer) for q in rounds)
 
 
 def test_single_topic_uses_whole_local_bank_before_repeats(monkeypatch):
     cog = Quiz(None)
-    monkeypatch.setattr(cog, "catalog", AsyncMock(side_effect=AssertionError("a local question requested Riot")))
 
     async def play():
         history = []
-        for _ in quiz.LOCAL_QUESTIONS["science"]:
+        for _ in quiz.EXPERT_QUESTIONS["science"]:
             q = await cog.make_question("science", history)
             assert q.topic == "science" and q.history_key not in history
             history.append(q.history_key)
-        assert len(history) >= 6
+        assert len(history) >= 4
         oldest = await cog.make_question("science", history)
         assert oldest.history_key == history[0]
 
@@ -110,7 +108,7 @@ def test_failed_timeout_message_does_not_remove_the_next_round(monkeypatch):
     cog.active[42] = old
     monkeypatch.setattr(game.config, "QUIZ_ANSWER_SECONDS", 0)
 
-    async def send(text):
+    async def send(text, **kwargs):
         if text.startswith("💡"):
             return
         cog.active[42] = new
@@ -120,28 +118,31 @@ def test_failed_timeout_message_does_not_remove_the_next_round(monkeypatch):
     assert cog.active.get(42) is new
 
 
-def test_league_keeps_data_dragon_questions_and_skips_recent_champion(monkeypatch):
-    from cogs import quiz as game
+@pytest.mark.parametrize("topic", ["mixed", *quiz.TOPICS])
+def test_every_theme_uses_the_expert_bank(topic, monkeypatch):
     cog = Quiz(None)
-    catalog = {"Ahri": {"id": "Ahri", "name": "Ари", "title": "Девятихвостая лисица"},
-               "Annie": {"id": "Annie", "name": "Энни", "title": "Дитя тьмы"}}
-    monkeypatch.setattr(cog, "catalog", AsyncMock(return_value=catalog))
-    monkeypatch.setattr(game.POOL, "all", AsyncMock(return_value=[]))
-    monkeypatch.setattr(quiz, "QUESTION_KINDS", ("title",))
-    question = asyncio.run(cog.make_question("lol", ["lol:ари"]))
-    assert "Дитя тьмы" in question.text and question.accepts("Annie")
+    question = object()
+    def select(recent, *, topic):
+        assert recent == ["lol:previous"] and topic == selected
+        return question
+    selected = topic
+    monkeypatch.setattr(quiz, "expert_question", select, raising=False)
+    assert asyncio.run(cog.make_question(topic, ["lol:previous"])) is question
 
 
 def test_optional_slash_choice_and_local_alias_award_only_the_first_answer(tmp_path, monkeypatch):
     from cogs import quiz as game
+    from bets import Wallets
     from storage import JsonStore
 
     choice = Quiz.quiz_now.parameters[0]
     assert not choice.required
     assert {option.value for option in choice.choices} == {"mixed", "lol", "science", "games", "culture", "geography"}
-    wallet = SimpleNamespace(add=lambda g, u, count: payments.append((g, u, count)), save=AsyncMock())
-    payments = []
-    cog = Quiz(SimpleNamespace(get_cog=lambda name: SimpleNamespace(wallets=wallet)))
+    wallet = Wallets(tmp_path / "wallet.json")
+    wallet.load()
+    initial_balance = wallet.balance(1, 3)
+    stats = SimpleNamespace(wallets=wallet)
+    cog = Quiz(SimpleNamespace(get_cog=lambda name: stats if name == "Stats" else None))
     cog.store = JsonStore(tmp_path / "quiz.json")
     cog.store.load()
     question = next(q for q in quiz.LOCAL_QUESTIONS["games"] if q.accepts("тетрис"))
@@ -151,16 +152,20 @@ def test_optional_slash_choice_and_local_alias_award_only_the_first_answer(tmp_p
     channel = SimpleNamespace(id=2, guild=guild, send=AsyncMock())
     message = SimpleNamespace(author=SimpleNamespace(id=3, bot=False, display_name="Игрок"), channel=channel,
                               guild=guild, content="TETRIS!", reply=AsyncMock())
+    other = SimpleNamespace(author=SimpleNamespace(id=4, bot=False, display_name="Второй"), channel=channel,
+                            guild=guild, content="тетрис", reply=AsyncMock())
 
     async def play():
         interaction = SimpleNamespace(channel=channel, channel_id=channel.id, response=SimpleNamespace(send_message=AsyncMock()))
         await Quiz.quiz_now.callback(cog, interaction, topic="games")
         cog.make_question.assert_awaited_once_with("games", [])
         assert not await cog.ask(channel, "games")
-        await cog.on_message(message)
-        await cog.on_message(message)
+        await asyncio.gather(cog.on_message(message), cog.on_message(other), cog.on_message(message))
 
     asyncio.run(play())
-    assert payments == [(1, 3, 50)]
+    wallet.load()
+    assert wallet.balance(1, 3) == initial_balance + 50
+    other.reply.assert_not_awaited()
+    cog.store.load()
     assert cog.store.data["1"]["scores"] == {"3": 1}
     assert question.history_key in cog.store.data["1"]["recent"]

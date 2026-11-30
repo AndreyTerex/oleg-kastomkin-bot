@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import random
@@ -43,6 +44,7 @@ import role_requests
 import sweat
 from llm import LLMClient, LLMUnavailable, build_providers
 from memory import Memory
+from shared_state import SharedStateError
 from storage import JsonStore, async_transaction
 from utils import member_lanes, respond
 
@@ -83,7 +85,8 @@ HELP_QUESTION = re.compile(
 # Так пост /leaderboard выглядит в истории чата для модели (см. describe).
 LEADERBOARD_POST = "Таблица лидеров"
 STATS_TOPIC = re.compile(
-    r"стат|винрейт|лучш|топ|лидер|побед|рейтинг|сильн|слаб|таблиц|табличк|elo|эло|(?<!в)мест[оаеу]|mvp|мвп",
+    r"винрейт|лидерборд|лидеров|/stats\b|стат[уыа]?\b|(?:мо[яию]|его|твоя) статистик|статистик\w* (?:игр|игрок|каток)|"
+    r"турнирн\w* таблиц|табличк|\b(?:elo|эло|mvp|мвп)\b|(?:у меня|мо[её]|я на каком) мест|кто (?:сильнее|лидирует)",
     re.IGNORECASE,
 )
 # Вопрос про то, кто на какой линии, а не про игру на линии («как стоять на миде»).
@@ -96,8 +99,9 @@ BURST_WINDOW = 2 * 60
 
 # О сборе Олег узнаёт, только когда о нём говорят, — иначе суёт «19:00» в каждую реплику.
 LOBBY_TOPIC = re.compile(
-    r"кастом|сбор|катк|запис|кто (играет|идёт|идет|будет|в игру)|\b\d{1,2}[:.]\d{2}\b|состав|драфт|капитан|режим|aram|арам|flex|флекс"
-    r"|бан|забан|пик|раздач|чемп|чамп|контр|против них|соперник|команд|сторон|синие|синих|красные|красных",
+    r"кастом|\bсбор(?:ы|а|е|у|ом)?\b|катк|запис(?:аться|ался|ал[аи]|ан|ывать)|кто (играет|в игру)|"
+    r"состав команд|драфт|капитан|\baram\b|\bарам\b|\bflex\b|\bфлекс\b|\bбан(?:ы|ов|ить)?\b|забан|"
+    r"\bпик(?:и|ать|нуть|ов)?\b|раздач|чемпион|чамп|контрпик|соперник|синяя сторона|красная сторона",
     re.IGNORECASE,
 )
 # Просьбы помолчать обычными словами работают как /oleg-quiet.
@@ -174,6 +178,7 @@ MSK = timezone(timedelta(hours=3))
 
 @dataclass
 class ChannelState:
+    outage_notice_until: float = 0
     activity: deque = field(default_factory=lambda: deque(maxlen=50))
     last_spoke: float = 0.0
     last_reaction: float = 0.0
@@ -296,6 +301,9 @@ class Chat(commands.Cog):
             if await self.handle_memory(message):
                 return
 
+        memes = self.bot.get_cog("Memes")
+        if memes is not None and await memes.maybe_chat_meme(message, called=called):
+            return
         if not self.client.enabled or self.is_quiet(message.channel.id):
             if called:
                 log.info("Олега позвали в #%s, но он молчит (%s)", message.channel,
@@ -510,12 +518,17 @@ class Chat(commands.Cog):
                 message, called=called, mood=mood, tactic=tactic, help_mode=help_mode,
             )
             allow_skip = not called
+            limits = {"soft_limit": HELP_SOFT_LIMIT, "hard_limit": HELP_LIMIT} if help_mode else {}
+            recent = self.recent_replies
 
             def choose(text: str) -> str | None:
                 # Обрезанный JSON мог содержать действие. Из него нельзя отправлять реплику об успехе.
                 if called and "{" in text and parse_json(text) is None:
                     return None
-                return pick_variant(text, allow_skip=allow_skip, avoid_openings=openings)
+                variant = pick_variant(text, allow_skip=allow_skip, avoid_openings=openings)
+                if variant and reply_digest(clean_reply(variant, **limits)) in recent:
+                    return None
+                return variant
 
             async with typing_if_possible(message.channel):
                 generation_started = time.monotonic()
@@ -536,18 +549,31 @@ class Chat(commands.Cog):
                 state.answers.append(state.last_spoke)
                 log.info("Олег выполнил по подсказке модели: %s (%s)", action, reply.model)
                 return
-            limits = {"soft_limit": HELP_SOFT_LIMIT, "hard_limit": HELP_LIMIT} if help_mode else {}
-            text, state.last_tail = tidy_tail(clean_reply(choose(reply.text) or "", **limits), state.last_tail)
+            selected = choose(reply.text)
+            if selected is None and called:
+                await self.react(message, "🤔")
+                return
+            original = clean_reply(selected or "", **limits)
+            text, state.last_tail = tidy_tail(original, state.last_tail)
             if not text:
                 if allow_skip:
                     # Модель решила промолчать — следующую попытку встрять откладываем, но не на весь кулдаун.
                     state.last_spoke = time.time() - SPONTANEOUS_COOLDOWN / 2
                     log.info("Олег решил не встревать в #%s", message.channel)
                 return
-            if called:
-                sent = await self.reply_or_send(message, text)
-            else:
-                sent = await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            # Reserve before awaiting Discord so simultaneous channels cannot send the same line.
+            digest = reply_digest(original)
+            recent.append(digest)
+            try:
+                if called:
+                    sent = await self.reply_or_send(message, text)
+                else:
+                    sent = await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except discord.Forbidden:
+                if digest in recent:
+                    recent.remove(digest)
+                raise
+            del recent[:-1024]
             state.last_spoke = time.time()
             state.answers.append(state.last_spoke)
             # Обе метки времени берём у Discord. Часы компьютера могут отставать.
@@ -555,9 +581,10 @@ class Chat(commands.Cog):
             elapsed = (sent_at - message.created_at).total_seconds() if isinstance(sent_at, datetime) else None
             log.info("Олег ответил (%s, %d токенов), генерация %.2f с%s", reply.model, reply.tokens,
                      generation_seconds, f", от сообщения до отправки {elapsed:.2f} с" if elapsed is not None else "")
+            await self.save_reply_history()
         except asyncio.TimeoutError:
             if called:
-                await self.reply_or_send(message, "Не успел ответить. Попробуй ещё раз чуть позже.")
+                await self.notice_outage(message)
         except LLMUnavailable as error:
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
@@ -571,7 +598,7 @@ class Chat(commands.Cog):
                 elif called:
                     await self.react(message, "😴")
             elif called:
-                await self.reply_or_send(message, "Мысль была шикарная, но связь её съела. Попробуй ещё раз чуть позже.")
+                await self.notice_outage(message)
             log.warning("Олег не смог ответить: %s", error)
         except discord.HTTPException:
             log.exception("Не удалось отправить ответ Олега")
@@ -588,8 +615,12 @@ class Chat(commands.Cog):
         history = await self.fetch_history(message)
         lines, speakers = await self.collect_history(message, history)
         facts = [f"Сейчас {now_msk()}."]
+        question = "\n".join(question_lines(message, self.bot.user, self.opted_out)) if called else ""
+        subject = question if called else message.content
+        about_lobby = bool(LOBBY_TOPIC.search(subject))
+        about_stats = bool(STATS_TOPIC.search(subject)) or LEADERBOARD_POST in subject
         people = []
-        for member in speakers.values():
+        for member in speakers.values() if about_lobby or about_stats else ():
             lanes = ", ".join(lane.label for lane in member_lanes(member)) or "линии не отмечены"
             line = f"- {one_line(member.display_name)}: {lanes}"
             record = self.player_stats(message.guild.id, member.id)
@@ -606,15 +637,12 @@ class Chat(commands.Cog):
         for fact in self.memory.general(message.guild.id)[-4:]:
             memories.append(f"- {fact}")
 
-        question = "\n".join(question_lines(message, self.bot.user, self.opted_out)) if called else ""
-        recent_text = " ".join([*lines[-8:], question])
-        if help_mode or LOBBY_TOPIC.search(recent_text):
+        if about_lobby:
             lobby = self.lobby_summary(message.guild, author_id=message.author.id if called else None)
             if lobby:
                 facts.append(lobby)
         # Про статистику спрашивают и без слова «статистика»: «где ещё трое?» под постом таблицы лидеров.
-        about_stats = bool(STATS_TOPIC.search(message.content)) or LEADERBOARD_POST in recent_text
-        if help_mode:
+        if help_mode and (about_lobby or about_stats or re.search(r"команд|умеешь|/\w+|бот|викторин", subject, re.I)):
             # На вопросы — знания о боте и сервере, чтобы отвечать фактами, а не догадками.
             facts.append(self.commands_summary(message.guild))
             if about_stats:
@@ -651,11 +679,13 @@ class Chat(commands.Cog):
             task_parts.append(persona.ACTIONS)
         else:
             task_parts.append(persona.SKIP_OPTION)
-        if mood is not None:
+        if mood is not None and (about_lobby or about_stats):
             tactic_name, tactic_description = tactic or ("просто ответить", "ответь по ситуации.")
             task_parts.insert(0, persona.MOOD_LINE.format(
                 name=mood[0], description=mood[1], tactic=tactic_name, tactic_description=tactic_description,
             ))
+        elif mood is not None:
+            task_parts.insert(0, persona.SOCIAL_BEAT)
 
         sections = [
             section("context", "\n\n".join(facts)),
@@ -1092,6 +1122,25 @@ class Chat(commands.Cog):
         stats_cog = self.bot.get_cog("Stats")
         return stats_cog.stats.player(guild_id, user_id) if stats_cog is not None else None
 
+    @property
+    def recent_replies(self) -> list[str]:
+        return self.store.data.setdefault("recent_chat_replies", [])
+
+    async def save_reply_history(self) -> None:
+        try:
+            await self.store.save()
+        except (OSError, SharedStateError) as error:
+            log.warning("История реплик пока только в памяти (%s)", type(error).__name__)
+
+    async def notice_outage(self, message: discord.Message) -> None:
+        state = self.state(message.channel.id)
+        now = time.monotonic()
+        if now < state.outage_notice_until:
+            await self.react(message, "📡")
+            return
+        state.outage_notice_until = now + 60
+        await self.reply_or_send(message, "Потеряла связь с моделью. Попробуй ещё раз чуть позже.")
+
     async def oleg_line(self, task: str, *, economy: bool = False, limit: int = ROAST_LIMIT) -> str | None:
         """Одна реплика Олега по заданию кода (итоги недели, приглашение на кастомку). None — нейросети молчат."""
         if not self.client.enabled:
@@ -1109,12 +1158,25 @@ class Chat(commands.Cog):
         try:
             reply = await self.client.complete(
                 persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
-                validate=lambda text: pick_variant(text) is not None, economy=economy,
+                validate=lambda text: self.fresh_line(text, limit=limit) is not None, economy=economy,
             )
         except LLMUnavailable:
             return None
-        text = clean_reply(pick_variant(reply.text) or "", soft_limit=ROAST_SOFT_LIMIT, hard_limit=limit)
-        return text or None
+        return await self.claim_line(reply.text, limit=limit)
+
+    def fresh_line(self, raw: str, *, limit: int, target=None) -> str | None:
+        text = clean_reply(pick_variant(raw) or "", soft_limit=ROAST_SOFT_LIMIT, hard_limit=limit)
+        if target is not None:
+            text = strip_leading_name(text, target)
+        return text if text and reply_digest(text) not in self.recent_replies else None
+
+    async def claim_line(self, raw: str, *, limit: int, target=None) -> str | None:
+        text = self.fresh_line(raw, limit=limit, target=target)
+        if text:
+            self.recent_replies.append(reply_digest(text))
+            del self.recent_replies[:-1024]
+            await self.save_reply_history()
+        return text
 
     # --- прожарка ----------------------------------------------------------
 
@@ -1182,13 +1244,12 @@ class Chat(commands.Cog):
         try:
             reply = await self.client.complete(
                 persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
-                validate=lambda text: pick_variant(text) is not None,
+                validate=lambda text: self.fresh_line(text, limit=ROAST_LIMIT, target=target) is not None,
             )
         except LLMUnavailable:
             await interaction.followup.send(random.choice(persona.SLEEPY_LINES))
             return
-        text = clean_reply(pick_variant(reply.text) or "", soft_limit=ROAST_SOFT_LIMIT, hard_limit=ROAST_LIMIT)
-        text = strip_leading_name(text, target)
+        text = await self.claim_line(reply.text, limit=ROAST_LIMIT, target=target)
         if not text:
             await interaction.followup.send("Слов нет. Буквально — модель промолчала 🙃")
             return
@@ -1431,6 +1492,12 @@ def question_lines(message: discord.Message, me, opted_out) -> list[str]:
 def is_help_question(text: str) -> bool:
     """Настоящий вопрос, а не просто зов («Олег, привет») — на него сначала ответ по делу."""
     return bool(HELP_QUESTION.search(NAME.sub(" ", text)))
+
+
+def reply_digest(text: str) -> str:
+    text = TAIL_ITEM.sub("", text).strip() or text
+    words = re.findall(r"\w+|(?<=\d)[.,/](?=\d)|[+−%=/<>-]", text.casefold().replace("ё", "е").replace("−","-"))
+    return hashlib.blake2s((" ".join(words) or text).encode(), digest_size=16).hexdigest()
 
 
 def opening(text: str) -> str:

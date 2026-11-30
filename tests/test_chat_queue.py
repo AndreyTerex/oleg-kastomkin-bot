@@ -74,7 +74,10 @@ class ChatFixture:
 
     async def complete(self, system, prompt, **kwargs):
         self.prompts.append(prompt)
-        return NS(text="Ответ на вопрос.", model="fixture", tokens=4)
+        answer = "Ответ на вопрос."
+        if not kwargs["validate"](answer):
+            answer = f"Другой ответ на вопрос номер {len(self.prompts)}."
+        return NS(text=answer, model="fixture", tokens=4)
 
     def message(self, mid, author, text, **kwargs):
         message = msg(mid, author, text, **kwargs)
@@ -135,6 +138,44 @@ def test_busy_calls_answer_each_question_once_with_its_own_context(monkeypatch):
     assert "где расписание" not in chat.prompts[1]
     question = chat.prompts[2].split("<question>")[1].split("</question>")[0]
     assert "где расписание" in question and "кто играет" not in question
+
+
+def test_social_question_does_not_load_lobby(monkeypatch):
+    chat = ChatFixture(monkeypatch)
+    chat.cog.lobby_summary = lambda *a, **kw: pytest.fail("irrelevant lobby")
+    message = chat.message(1, 2, "Олег, как спасти банановый хлеб?")
+    prompt, _ = asyncio.run(chat.cog.build_prompt(message, called=True, help_mode=True))
+    assert "банановый хлеб" in prompt
+
+
+def test_repeated_line_rejected_after_restart_in_another_channel(monkeypatch, tmp_path):
+    from storage import JsonStore
+
+    first = ChatFixture(monkeypatch)
+    first.cog.store = JsonStore(tmp_path / "oleg.json")
+    asyncio.run(first.cog.on_message(first.message(1, 8, "Олег, почему?")))
+    again = ChatFixture(monkeypatch)
+    again.channel.id = 72
+    again.cog.store = JsonStore(first.cog.store.path)
+    again.cog.store.load()
+    asyncio.run(again.cog.on_message(again.message(2, 8, "Олег, зачем?")))
+    assert first.replies[0][1] != again.replies[0][1]
+
+
+def test_timeout_saving_chat_history_does_not_send_second_reply(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    chat = ChatFixture(monkeypatch)
+    chat.cog.store.save = AsyncMock(side_effect=TimeoutError)
+    asyncio.run(chat.cog.on_message(chat.message(17, 8, "Олег, что случилось?")))
+    assert chat.replies == [(17, "Ответ на вопрос.")]
+
+
+def test_duplicate_detection_preserves_the_math():
+    digest = chat_module.reply_digest
+    assert digest("Это −30!") != digest("Это +30!")
+    assert digest("3/5") != digest("3,5")
+    assert digest("Вот так!") == digest("ВОТ ТАК. 😎")
 
 
 @pytest.mark.parametrize("addressed", [False, True])
