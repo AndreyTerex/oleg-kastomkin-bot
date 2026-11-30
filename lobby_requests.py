@@ -34,6 +34,15 @@ MENTION = re.compile(r"<@[!&]?\d+>")
 TAGGED_LIST = re.compile(r"<@!?\d+>(?:(?:\s*,\s*(?:и\s+)?|\s+(?:и\s+)?)<@!?\d+>)*", re.IGNORECASE)
 ADDRESS = re.compile(r"^\s*(?:(?:олег|олеж|олежа|олежка|кастомкин|пожалуйста|плиз)\b[\s,!:—-]*)+", re.I)
 LIST_SEPARATOR = re.compile(r"\s*,\s*(?:и\s+)?|\s+и\s+", re.I)
+# При одном теге остальной текст может быть комментарием («он овощ, кнопку нажать не может»), но не
+# должен менять смысл просьбы: «меня вместо @A», «не переводи @A», второй глагол или второе направление.
+CONFLICT = re.compile(r"(?<!\w)(меня|себя|мне|себе|вместо|кроме|никого)(?!\w)", re.IGNORECASE)
+NEGATED_VERB = re.compile(r"(?<!\w)не\s+(?:\w+\s+)?" + VERB.pattern, re.IGNORECASE)
+# Ответ на «Кого именно?»: только теги и слова-связки.
+FILLER = re.compile(r"(?:вот|его|ее|её|их|это|этого|эту|этих|он|она|они|олег\w*|кастомкин|пожалуйста|плиз|пж|"
+                    r"да|ну|ок|окей)", re.IGNORECASE)
+GROUP = "\x00"
+JOINED_LIST = re.compile(r"\x00\s*(?:,\s*(?:и\s+)?|и\s+)\w|\w\s*(?:,\s*(?:и\s+)?|\s+и\s+)\x00", re.IGNORECASE)
 LOBBY_WORD = re.compile(
     r"(?:пожалуйста|плиз|в|во|из|на|место|основн\w*|"
     r"запас\w*|состав\w*|сбор\w*|кастомк\w*|скрим\w*|игр(?:у|е|ы|ающих|ающие)|старт\w*|лобби|спис\w*)",
@@ -61,7 +70,8 @@ def explicit_mentions(
     return targets if {m.id for m in targets} == ids else None
 
 
-def without_recipient_list(content: str, bot_id: int, members: list[discord.Member]) -> str | None:
+def without_recipient_list(content: str, bot_id: int, members: list[discord.Member], *,
+                           marker: str = " ") -> str | None:
     """Убираем единый список адресатов. Раздельные упоминания могут относиться к разным просьбам."""
     content = content.replace(f"<@{bot_id}>", " ").replace(f"<@!{bot_id}>", " ")
     groups = list(TAGGED_LIST.finditer(content))
@@ -71,7 +81,7 @@ def without_recipient_list(content: str, bot_id: int, members: list[discord.Memb
     ids = {int(value) for value in re.findall(r"<@!?(\d+)>", group[0])}
     if ids != {member.id for member in members}:
         return None
-    return content[:group.start()] + " " + content[group.end():]
+    return content[:group.start()] + marker + content[group.end():]
 
 
 TRANSLIT = str.maketrans({
@@ -175,6 +185,21 @@ def named_targets(
     return found, False
 
 
+def clear_command(command: str) -> bool:
+    """Одна просьба с глаголом и одним направлением; лишние слова — комментарий, а не уточнение."""
+    return (len(VERB.findall(command)) == 1 and not NEGATED_VERB.search(command) and not CONFLICT.search(command)
+            and not (TO_SUB.search(command) and TO_IN.search(command)))
+
+
+def only_mentions(message: discord.Message, bot_id: int) -> bool:
+    """Сообщение — только теги (ответ на «Кого именно?»), без новой просьбы."""
+    content = getattr(message, "content", "") or ""
+    if not re.search(r"<@!?(\d+)>", content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "")):
+        return False
+    words = re.findall(r"\w+", MENTION.sub(" ", content))
+    return all(FILLER.fullmatch(word) or LIST_SEPARATOR.fullmatch(f" {word} ") for word in words)
+
+
 def parse(
     message: discord.Message, bot_user: discord.abc.User, candidates: list[discord.Member]
 ) -> LobbyRequest | None:
@@ -204,11 +229,16 @@ def parse(
         return request
     request.targets = tagged
     if request.targets:
-        remaining = without_recipient_list(message.content, bot_user.id, request.targets)
-        command = ADDRESS.sub("", remaining) if remaining is not None else None
-        if (command is None or LIST_SEPARATOR.search(command)
+        remaining = without_recipient_list(message.content, bot_user.id, request.targets, marker=f" {GROUP} ")
+        marked = ADDRESS.sub("", remaining) if remaining is not None else None
+        # «<@3> и Seva», «Олега, <@4>»: к тегам пристёгнут адресат без тега — это надо уточнить.
+        joined = marked is not None and JOINED_LIST.search(marked)
+        command = marked.replace(GROUP, " ") if marked is not None and not joined else None
+        strict = command is None or not has_verb
+        if (command is None or (strict and (LIST_SEPARATOR.search(command)
                 or any(not (LOBBY_WORD.fullmatch(word) or VERB.fullmatch(word))
-                       for word in re.findall(r"\w+", command))):
+                       for word in re.findall(r"\w+", command))))
+                or (not strict and not clear_command(command))):
             request.ambiguous = True
             request.targets = []
             return request

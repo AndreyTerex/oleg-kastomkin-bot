@@ -19,7 +19,9 @@ from utils import NEUTRAL
 
 log = logging.getLogger("scrimbot.patchnotes")
 RETRY_DELAYS = (30, 120, 300, 900)
-COMMENT_TIMEOUT = 2
+# Доставка идёт в фоне и никого не задерживает: даём нейросети время на живую реплику Олежки
+# (2 секунд почти никогда не хватало — в канал уходила заглушка).
+COMMENT_TIMEOUT = 20
 FALLBACK_COMMENT = "Я обновилась ♡ Вот что нового."
 
 

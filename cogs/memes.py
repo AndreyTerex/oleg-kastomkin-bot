@@ -1,256 +1,309 @@
-"""Occasional context-matched meme links for chat and the quiz."""
+"""Мемы про сервер: «Олег, кинь мем», «сделай мем про Геру», иногда — сама в болтливом канале.
+
+Подписи придумывает нейросеть по свежему чату, памяти и статистике; картинку рисует memes.py:
+аватарка участника или сплэш-арт чемпиона. Тех, кто попросил не подкалывать (/oleg-ignore-me),
+на мемах нет.
+"""
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import io
 import logging
 import os
 import random
 import re
 import time
-from datetime import UTC, datetime
 
 import aiohttp
 import discord
-from discord.ext import commands, tasks
+from discord.ext import commands
 
+import lobby_requests
+import memes
+import persona
+from champions import POOL, ChampionsUnavailable
 from llm import LLMUnavailable
-from memes import FEEDS, MAX_POST_AGE, TOPICS, Meme, MemeCache, review_image
-from shared_state import SharedStateError
-from storage import JsonStore
 
 log = logging.getLogger("scrimbot.memes")
+
 REQUEST = re.compile(
-    r"\b(?:найди|покажи|скинь|кинь|пришли|подкинь|дай|давай|есть)\s+"
-    r"(?:(?:мне|нам|пожалуйста|пж|свежий|новый)\s+){0,3}мем(?:ы|чик\w*)?\b", re.IGNORECASE,
-)
-MEME_WORD = re.compile(r"\bмем(?:ы|чик\w*)?\b", re.IGNORECASE)
-NO_MEME = re.compile(
-    r"\b(?:не|без)\s+(?:(?:надо|нужно|хочу|хотим|давай|дайте|кидай(?:те)?|скинь|скидывай|"
-    r"посылай|присылай|показывай|покажи|дай|пришли|подкидывай|мне|нам|пожалуйста)\s+){0,5}"
-    r"мем(?:ы|ов|чик\w*)?\b",
+    r"(?<!\w)(?:найди|покажи|скинь|кинь|пришли|подкинь|дай|давай|сделай|сделаешь|нарисуй|запили|замути|сгенерируй|"
+    r"сваргань|придумай|го|можно)\s+(?:(?:мне|нам|пожалуйста|пж|плиз|свежий|новый|ещё|еще|какой-нибудь|смешной)\s+){0,3}"
+    r"мем(?:ы|чик\w*|ас\w*)?(?!\w)",
     re.IGNORECASE,
 )
-HAS_SUBJECT = re.compile(r"\b(?:про|об?|на\s+тему)\s+\w", re.IGNORECASE)
-CHANNEL_COOLDOWN = 30 * 60
-REQUEST_COOLDOWN = 60
-HISTORY_KEY = "meme_history"
-HISTORY_LIMIT = 2048
-HISTORY_SAVE_RETRIES = (2, 10)
+MEME_WORD = re.compile(r"(?<!\w)мем(?:ы|чик\w*|ас\w*)?(?!\w)", re.IGNORECASE)
+NO_MEME = re.compile(
+    r"(?<!\w)(?:не|без)\s+(?:(?:надо|нужно|хочу|хотим|давай|дайте|кидай(?:те)?|скидывай|посылай|присылай|"
+    r"показывай|делай|рисуй|мне|нам|пожалуйста)\s+){0,4}мем(?:ы|ов|чик\w*)?(?!\w)",
+    re.IGNORECASE,
+)
+SUBJECT = re.compile(r"(?<!\w)(?:про|об?|на\s+тему)\s+(?P<subject>.{2,80})", re.IGNORECASE)
+REQUEST_COOLDOWN = 45  # по запросу — не чаще раза в 45 с на канал
+CHANNEL_COOLDOWN = 40 * 60  # сама — не чаще раза в 40 минут
 CHAT_CHANCE = 0.015
-QUIZ_CHANCE = 0.25
-REVIEW_SECONDS = 8
+QUIZ_CHANCE = 0.2
+GENERATION_TIMEOUT = 25
+SPLASH_URL = "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{champion_id}_0.jpg"
+PICTURE_BYTES = 6 * 1024 * 1024
+NO_MODEL_LINE = "Нейросеть сейчас не отвечает — мем придумаю чуть позже."
+OPTED_OUT_LINE = "Про этого человека мемы не делаю — он просил его не трогать."
 
 
-def current_time() -> datetime:
-    return datetime.now(UTC)
+def _norm(text: str) -> str:
+    return re.sub(r"[^0-9a-zа-я]", "", (text or "").casefold().replace("ё", "е"))
 
 
 class Memes(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.enabled = os.getenv("OLEG_MEMES", "1").strip().lower() not in ("0", "off", "no", "false")
-        self.cache = MemeCache()
         self.last_sent: dict[int, float] = {}
-        self.reserved: set[str] = set()
-        self.history_dirty = False
-        self.history_lock = asyncio.Lock()
+        self.busy: set[int] = set()
         self.pending: set[asyncio.Task] = set()
-        self.review_slots = asyncio.Semaphore(2)
-        self.feed_available: bool | None = None
-
-    async def cog_load(self) -> None:
-        if self.enabled:
-            self.refresh.start()
+        self._session: aiohttp.ClientSession | None = None
 
     async def cog_unload(self) -> None:
-        feeder = self.refresh.get_task()
-        self.refresh.cancel()
-        pending = tuple(self.pending)
-        for task in pending:
+        for task in tuple(self.pending):
             task.cancel()
-        await asyncio.gather(*pending, *(task for task in (feeder,) if task is not None), return_exceptions=True)
+        await asyncio.gather(*self.pending, return_exceptions=True)
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
 
-    @tasks.loop(minutes=15)
-    async def refresh(self) -> None:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6), trust_env=False) as session:
-            available = any(await asyncio.gather(*(self.cache.refresh(session, feed) for feed in FEEDS)))
-        if available != self.feed_available:
-            self.feed_available = available
-            log.info("Ленты мемов Bluesky %s", "доступны" if available else "недоступны, использую свежий кеш")
-        if self.history_dirty and (store := self.history_store()) is not None:
-            await self.save_history(store)
+    # --- когда делать мем --------------------------------------------------------
 
-    def history_store(self) -> JsonStore | None:
-        return getattr(self.bot.get_cog("Chat"), "store", None)
+    def chat(self):
+        return self.bot.get_cog("Chat") if self.enabled else None
 
-    async def save_history(self, store: JsonStore) -> None:
-        async with self.history_lock:
-            for delay in (0, *HISTORY_SAVE_RETRIES):
-                if not self.history_dirty:
-                    return
-                if delay:
-                    await asyncio.sleep(delay)
-                self.history_dirty = False
-                try:
-                    await store.save()
-                except asyncio.CancelledError:
-                    self.history_dirty = True
-                    raise
-                except (OSError, SharedStateError) as error:
-                    self.history_dirty = True
-                    log.warning("Отметка об отправленном меме не сохранена (%s); повторю только запись",
-                                type(error).__name__)
-
-    def allowed_mode(self, channel, author_id: int | None) -> str:
+    def mode(self, channel, author_id: int | None) -> str:
+        chat = self.chat()
         guild = getattr(channel, "guild", None)
-        chat = self.bot.get_cog("Chat") if self.enabled else None
-        if chat is None or guild is None or (author_id is not None and chat.opted_out(author_id)):
+        if chat is None or guild is None or guild.me is None or not chat.client.enabled:
             return "off"
-        if chat.is_quiet(channel.id) or guild.me is None:
+        if (author_id is not None and chat.opted_out(author_id)) or chat.is_quiet(channel.id):
             return "off"
         permissions = channel.permissions_for(guild.me)
-        can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
-        return chat.mode_for(channel) if can_send else "off"
-
-    def choose(self, channel, text: str, *, tick: float, topics: frozenset[str] = frozenset(),
-               any_topic: bool = False) -> Meme | None:
-        store = self.history_store()
-        history = store.data.get(HISTORY_KEY, {}) if store is not None else None
-        if not isinstance(history, dict):
-            return None
-        now = current_time()
-        cutoff = now.timestamp()
-        blocked = {key for key, until in history.items() if type(until) is not int or until > cutoff}
-        blocked.update(self.reserved)
-        # Пропускаем новую публикацию, если история полна. Свежие записи не вытесняем.
-        if len(blocked) >= HISTORY_LIMIT:
-            return None
-        prefix = f"{channel.guild.id}:"
-        excluded = {key[len(prefix):] for key in blocked if key.startswith(prefix)}
-        return self.cache.choose(text, now=now, tick=tick, topics=topics, excluded=excluded, any_topic=any_topic)
-
-    def schedule(self, sender, channel, meme: Meme | None, tick: float, *, author_id, explicit=False,
-                 text="", topics=frozenset(), any_topic=False) -> None:
-        self.last_sent = {key: last for key, last in self.last_sent.items() if tick - last < CHANNEL_COOLDOWN}
-        self.last_sent[channel.id] = tick
-        store = self.history_store() if meme is not None else None
-        reservation = f"{channel.guild.id}:{meme.url}" if meme is not None and store is not None else None
-        if reservation:
-            self.reserved.add(reservation)
-        task = asyncio.create_task(self.review_and_send(sender, channel, meme, store, reservation,
-                                                        author_id, explicit, text, topics, any_topic))
-        self.pending.add(task)
-        task.add_done_callback(self.pending.discard)
-
-    async def verdict_for(self, image: str) -> bool | None:
-        cached = self.cache.cached_verdict(image, time.monotonic())
-        if cached is not None:
-            return cached
-        if self.review_slots.locked():
-            return None
-        async with self.review_slots:
-            accepted = await review_image(self.bot.get_cog("Chat").client, image)
-        if accepted is not None:
-            self.cache.remember(image, accepted, time.monotonic())
-        return accepted
-
-    async def review_and_send(self, sender, channel, meme, store, reservation, author_id,
-                              explicit, text, topics, any_topic):
-        def allowed():
-            mode = self.allowed_mode(channel, author_id)
-            return mode == "chatty" or (explicit and mode == "called")
-
-        approved = False
-        try:
-            try:
-                async with asyncio.timeout(REVIEW_SECONDS):
-                    for attempt in range(2):
-                        if not meme or not allowed():
-                            break
-                        verdict = await self.verdict_for(meme.image)
-                        if verdict is True:
-                            approved = True
-                            break
-                        if verdict is None or attempt == 1:
-                            break
-                        self.reserved.discard(reservation)
-                        meme = self.choose(channel, text, tick=time.monotonic(), topics=topics, any_topic=any_topic)
-                        reservation = f"{channel.guild.id}:{meme.url}" if meme is not None else None
-                        if reservation:
-                            self.reserved.add(reservation)
-            except (TimeoutError, aiohttp.ClientError, OSError, LLMUnavailable):
-                pass
-            if allowed() and (approved or explicit):
-                await self.send(sender, channel, meme if approved else None, store, reservation if approved else None)
-        finally:
-            self.reserved.discard(reservation)
-
-    async def send(self, sender, channel, meme: Meme | None, store: JsonStore | None, reservation: str | None) -> None:
-        kwargs = {"allowed_mentions": discord.AllowedMentions.none()}
-        if reservation:
-            kwargs["nonce"] = hashlib.blake2s(reservation.encode(), digest_size=12).hexdigest()
-        try:
-            permissions = channel.permissions_for(channel.guild.me)
-            if meme is not None and meme.image and permissions.embed_links:
-                embed = discord.Embed(title="🃏 Мем · Bluesky", url=meme.url)
-                embed.set_image(url=meme.image)
-                await sender(embed=embed, **kwargs)
-            else:
-                text = f"🃏 <{meme.url}>" if meme else "Свежего мема по теме пока не нашла."
-                await sender(text, suppress_embeds=True, **kwargs)
-        except (discord.HTTPException, aiohttp.ClientError, OSError, SharedStateError):
-            log.debug("Не удалось отправить мем в Discord")
-        else:
-            if reservation and store is not None:
-                now = current_time()
-                cutoff = now.timestamp()
-                history = store.data.setdefault(HISTORY_KEY, {})
-                expired = [key for key, until in history.items() if type(until) is int and until <= cutoff]
-                for key in expired:
-                    del history[key]
-                history[reservation] = int((now + MAX_POST_AGE).timestamp())
-                self.history_dirty = True
-                await self.save_history(store)
+        can_send = (permissions.send_messages_in_threads if isinstance(channel, discord.Thread)
+                    else permissions.send_messages)
+        return chat.mode_for(channel) if can_send and permissions.attach_files else "off"
 
     async def maybe_chat_meme(self, message: discord.Message, *, called: bool) -> bool:
-        """True if the meme response replaces the usual chat reply."""
-        if message.author.bot:
-            return False
-        mode = self.allowed_mode(message.channel, message.author.id)
-        if mode not in ("chatty", "called"):
+        """True — сообщение обработано здесь (мем или отказ), обычный ответ Олега не нужен."""
+        if message.author.bot or not self.enabled:
             return False
         text = message.content or ""
         if NO_MEME.search(text):
             return False
-        explicit = (called and bool(REQUEST.search(text) or (
-            MEME_WORD.search(text) and len(text.split()) <= 3
-        ))) or (mode == "chatty" and not message.mentions and bool(REQUEST.match(text.strip())))
+        mode = self.mode(message.channel, message.author.id)
+        if mode not in ("chatty", "called"):
+            return False
+        explicit = called and bool(REQUEST.search(text) or (MEME_WORD.search(text) and len(text.split()) <= 3))
         if not explicit and (called or mode != "chatty" or random.random() >= CHAT_CHANCE):
             return False
-        tick = time.monotonic()
-        if tick - self.last_sent.get(message.channel.id, -CHANNEL_COOLDOWN) < (
-            REQUEST_COOLDOWN if explicit else CHANNEL_COOLDOWN
-        ):
+        now = time.monotonic()
+        channel_id = message.channel.id
+        wait = REQUEST_COOLDOWN if explicit else CHANNEL_COOLDOWN
+        if channel_id in self.busy or now - self.last_sent.get(channel_id, -wait) < wait:
             return explicit
-        result = self.choose(message.channel, text, tick=tick, any_topic=explicit and not HAS_SUBJECT.search(text))
-        if result is None and not explicit:
-            return False
-        sender = message.reply if explicit else message.channel.send
-        self.schedule(sender, message.channel, result, tick, author_id=message.author.id, explicit=explicit,
-                      text=text, any_topic=explicit and not HAS_SUBJECT.search(text))
+        subject = SUBJECT.search(text) if explicit else None
+        self.schedule(message.channel, message, subject["subject"] if subject else "", explicit=explicit)
         return True
 
     async def maybe_quiz_meme(self, channel, *, topic: str, answer: str, winner_id: int | None) -> None:
-        if self.allowed_mode(channel, winner_id) != "chatty" or topic not in TOPICS or random.random() >= QUIZ_CHANCE:
+        """Иногда победителю викторины — демотиватор с его аватаркой."""
+        if winner_id is None or random.random() >= QUIZ_CHANCE or self.mode(channel, winner_id) != "chatty":
             return
-        tick = time.monotonic()
-        if tick - self.last_sent.get(channel.id, -CHANNEL_COOLDOWN) < CHANNEL_COOLDOWN:
+        now = time.monotonic()
+        if channel.id in self.busy or now - self.last_sent.get(channel.id, -CHANNEL_COOLDOWN) < CHANNEL_COOLDOWN:
             return
-        meme = self.choose(channel, answer, tick=tick, topics=frozenset({topic}))
-        if meme:
-            self.schedule(channel.send, channel, meme, tick, author_id=winner_id,
-                          text=answer, topics=frozenset({topic}))
+        member = channel.guild.get_member(winner_id)
+        if member is None:
+            return
+        task = (f"{member.display_name} первым ответил в викторине: правильный ответ «{answer}». "
+                "Сделай про это демотиватор с его аватаркой — по-доброму, как награда знатоку.")
+        self.schedule(channel, None, task, explicit=False, hero=member)
+
+    def schedule(self, channel, message, subject: str, *, explicit: bool, hero=None) -> None:
+        self.busy.add(channel.id)
+        self.last_sent[channel.id] = time.monotonic()
+        task = asyncio.create_task(self._make_and_send(channel, message, subject, explicit, hero))
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
+
+    # --- изготовление ------------------------------------------------------------
+
+    async def _make_and_send(self, channel, message, subject: str, explicit: bool, hero) -> None:
+        chat = self.chat()
+        try:
+            async with channel.typing() if explicit else _null():
+                made = await asyncio.wait_for(self._make(chat, channel, message, subject, hero),
+                                              GENERATION_TIMEOUT)
+            if isinstance(made, str):
+                if explicit:
+                    await self._say(message, made)
+                return
+            image, plan = made
+            if self.mode(channel, getattr(getattr(message, "author", None), "id", None)) == "off":
+                return
+            file = discord.File(io.BytesIO(image), filename="oleg-meme.png")
+            if message is not None and explicit:
+                await message.reply(file=file, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            else:
+                await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
+            self.last_sent[channel.id] = time.monotonic()
+            log.info("Мем в #%s: %s, «%s»", channel, plan.format, plan.top)
+        except (LLMUnavailable, TimeoutError):
+            if explicit:
+                await self._say(message, NO_MODEL_LINE)
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
+            log.warning("Мем не отправлен в #%s (%s)", channel, type(error).__name__)
+        finally:
+            self.busy.discard(channel.id)
+
+    async def _make(self, chat, channel, message, subject: str, hero):
+        guild = channel.guild
+        people = await self._people(chat, channel, message, hero)
+        if not people:
+            return "Не вижу, про кого тут делать мем, — поболтайте немного, и я придумаю."
+        lines = await self._chat_lines(chat, message)
+        named = self._named_target(subject, guild, chat)
+        if named is False:
+            return OPTED_OUT_LINE
+        if named is not None:
+            people.setdefault(named.id, named)
+        facts = []
+        for member in people.values():
+            fact = f"- {member.display_name}"
+            record = chat.player_stats(guild.id, member.id)
+            if record is not None:
+                fact += f": статистика кастомок {record.describe()}{chat.sweat_note(member.id, record)}"
+            remembered = chat.memory.about(guild.id, member.id)[-3:]
+            if remembered:
+                fact += "; помню: " + "; ".join(remembered)
+            facts.append(fact)
+        order = ""
+        if hero is not None:
+            order = subject
+        elif named is not None:
+            order = f"Мем заказали про {named.display_name}. Он и должен быть на картинке или в подписи."
+        elif subject:
+            order = f"Мем заказали на тему: {subject}"
+        prompt = "\n\n".join(part for part in (
+            f"<people>\n" + "\n".join(facts) + "\n</people>",
+            f"<chat>\n" + "\n".join(lines[-20:]) + "\n</chat>" if lines else "",
+            f"<order>{order}</order>" if order else "",
+            f"<task>{memes.PLAN_TASK}</task>",
+        ) if part)
+        reply = await chat.client.complete(persona.PERSONA, prompt, temperature=1.0, economy=not order,
+                                           validate=lambda text: memes.parse_plan(text) is not None)
+        plan = memes.parse_plan(reply.text)
+        if plan is None:
+            return "Не придумалось — попробуй ещё раз."
+        first, author = await self._picture(plan.picture, people)
+        second = (await self._picture(plan.picture2, people))[0] if plan.format == "versus" else None
+        if first is None and hero is not None:
+            first, author = await _avatar(hero), hero.display_name
+        image = await asyncio.to_thread(memes.render, plan, first, second, author=author)
+        return image, plan
+
+    async def _people(self, chat, channel, message, hero) -> dict[int, discord.Member]:
+        """Участники свежего разговора, которых можно изображать."""
+        people: dict[int, discord.Member] = {}
+        if hero is not None and not chat.opted_out(hero.id):
+            people[hero.id] = hero
+        if message is not None:
+            try:
+                _, speakers = await chat.collect_history(message)
+            except (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError):
+                speakers = {}
+            for member in (message.author, *speakers.values(), *getattr(message, "mentions", ())):
+                if isinstance(member, discord.Member) and not member.bot and not chat.opted_out(member.id):
+                    people.setdefault(member.id, member)
+        return people
+
+    async def _chat_lines(self, chat, message) -> list[str]:
+        if message is None:
+            return []
+        try:
+            lines, _ = await chat.collect_history(message)
+        except (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError):
+            return []
+        return lines
+
+    @staticmethod
+    def _named_target(subject: str, guild, chat):
+        """Участник из «мем про Геру». None — не участник; False — он просил его не трогать."""
+        if not subject:
+            return None
+        ids = [int(value) for value in re.findall(r"<@!?(\d+)>", subject)]
+        candidates = [m for m in guild.members if not m.bot]
+        if ids:
+            found = [m for m in candidates if m.id == ids[0]]
+        else:
+            words = re.findall(r"\w+", subject)[:3]
+            found = []
+            for word in words:
+                found = lobby_requests.matching_members(word, candidates)
+                if len(found) == 1:
+                    break
+            found = found if len(found) == 1 else []
+        if not found:
+            return None
+        return False if chat.opted_out(found[0].id) else found[0]
+
+    async def _picture(self, name: str, people: dict[int, discord.Member]) -> tuple[bytes | None, str]:
+        """Аватарка участника из списка или арт чемпиона; иначе None."""
+        if not name:
+            return None, ""
+        key = _norm(name)
+        for member in people.values():
+            if key and key in {_norm(member.display_name), _norm(member.name),
+                               _norm(getattr(member, "global_name", None) or "")}:
+                return await _avatar(member), member.display_name
+        try:
+            champions = await POOL.all()
+        except ChampionsUnavailable:
+            return None, name
+        champion = next((c for c in champions if _norm(c.name) == key or _norm(c.id) == key), None)
+        if champion is None:
+            return None, name
+        return await self._download(SPLASH_URL.format(champion_id=champion.id)), champion.name
+
+    async def _download(self, url: str) -> bytes | None:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
+        try:
+            async with self._session.get(url) as response:
+                if response.status != 200:
+                    return None
+                data = await response.content.read(PICTURE_BYTES + 1)
+                return data if len(data) <= PICTURE_BYTES else None
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            return None
+
+    @staticmethod
+    async def _say(message, text: str) -> None:
+        if message is None:
+            return
+        try:
+            await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+
+
+async def _avatar(member) -> bytes | None:
+    try:
+        return await member.display_avatar.replace(size=512, static_format="png").read()
+    except (discord.HTTPException, AttributeError, OSError, ValueError):
+        return None
+
+
+class _null:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *exc):
+        return False
 
 
 async def setup(bot: commands.Bot) -> None:
