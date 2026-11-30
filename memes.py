@@ -37,10 +37,13 @@ PLAN_TASK = (
     "- versus — «ожидание / реальность»: picture и top — ожидание, picture2 и bottom — реальность.\n"
     "picture и picture2 — ник участника из списка <people> (будет его аватарка) или имя чемпиона LoL "
     "по-русски (будет его арт). Выбирай то, что делает шутку понятнее.\n"
-    "Шутка — про конкретную зацепку из <chat>, <memory> или <people>: что человек писал, его линии, "
-    "статистика, потливость, недавний сбор. Не выдумывай события. Не трогай внешность, семью, "
+    "Шутка — про ОДНУ конкретную зацепку из <chat>, <memory> или <people>: что человек писал, его линии, "
+    "статистика, потливость, недавний сбор. Одна зацепка — одна шутка: не склеивай две истории в одну картинку; "
+    "нижняя строка — неожиданный поворот той же мысли, а не новая тема. Не выдумывай события. Не трогай внешность, семью, "
     "происхождение. Людей не из <people> не изображай. Подписи по-русски, коротко, без кавычек и эмодзи.\n"
-    "Ответ строго JSON: {\"format\": \"...\", \"picture\": \"...\", \"picture2\": \"...\", "
+    "Сначала в hook запиши одной фразой единственную зацепку, про которую мем (например: «Гера хвастается 12/1 "
+    "на Ясуо в кастомке»). top и bottom — только про неё; в другую историю из чата не уходи.\n"
+    "Ответ строго JSON: {\"hook\": \"...\", \"format\": \"...\", \"picture\": \"...\", \"picture2\": \"...\", "
     "\"top\": \"...\", \"bottom\": \"...\"}"
 )
 
@@ -59,7 +62,9 @@ def _clean(value, limit: int) -> str:
         return ""
     text = " ".join(value.split()).strip().strip("«»\"“”")
     text = re.sub(r"<@[!&]?\d+>|@(everyone|here)", "", text).strip()
-    return text[:limit].rstrip()
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0].rstrip(",;:—- ") + "…"
+    return text
 
 
 def parse_plan(raw) -> Plan | None:
@@ -74,7 +79,8 @@ def parse_plan(raw) -> Plan | None:
             return None
     if not isinstance(raw, dict) or raw.get("format") not in FORMATS:
         return None
-    plan = Plan(raw["format"], _clean(raw.get("picture"), 60), _clean(raw.get("top"), MAX_TOP),
+    top_limit = MAX_BOTTOM if raw["format"] == "quote" else MAX_TOP
+    plan = Plan(raw["format"], _clean(raw.get("picture"), 60), _clean(raw.get("top"), top_limit),
                 _clean(raw.get("bottom"), MAX_BOTTOM), _clean(raw.get("picture2"), 60))
     if not plan.picture or not plan.top:
         return None

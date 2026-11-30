@@ -131,3 +131,12 @@ def test_not_a_request(monkeypatch, text, called):
     monkeypatch.setattr(cog_module, "CHAT_CHANCE", 0)
     assert not asyncio.run(cog.maybe_chat_meme(_message(channel, hera, text), called=called))
     assert not cog.pending
+
+
+def test_long_captions_are_cut_on_a_word_boundary():
+    plan = memes.parse_plan(json.dumps({"format": "macro", "picture": "Тимо", "top": "слово " * 40,
+                                        "bottom": "ок"}, ensure_ascii=False))
+    assert plan.top.endswith("слово…") and len(plan.top) <= memes.MAX_TOP + 1
+    quote = memes.parse_plan(json.dumps({"format": "quote", "picture": "Гера", "top": "мысль " * 30},
+                                        ensure_ascii=False))
+    assert len(quote.top) > memes.MAX_TOP and quote.top.endswith("мысль…")
