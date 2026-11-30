@@ -178,6 +178,16 @@ def test_duplicate_detection_preserves_the_math():
     assert digest("Вот так!") == digest("ВОТ ТАК. 😎")
 
 
+def test_old_generated_joke_survives_more_than_a_thousand_new_lines(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    chat = ChatFixture(monkeypatch).cog
+    chat.store.save = AsyncMock()
+    chat.recent_replies.extend(chat_module.reply_digest(f"Реплика {i}") for i in range(1100))
+    assert asyncio.run(chat.claim_line("Свежий ответ.", limit=120))
+    assert chat.fresh_line("Реплика 0!", limit=120) is None
+
+
 @pytest.mark.parametrize("addressed", [False, True])
 def test_bare_call_consumes_followup_once_even_while_busy(monkeypatch, addressed):
     chat = ChatFixture(monkeypatch)

@@ -573,7 +573,6 @@ class Chat(commands.Cog):
                 if digest in recent:
                     recent.remove(digest)
                 raise
-            del recent[:-1024]
             state.last_spoke = time.time()
             state.answers.append(state.last_spoke)
             # Обе метки времени берём у Discord. Часы компьютера могут отставать.
@@ -1174,7 +1173,6 @@ class Chat(commands.Cog):
         text = self.fresh_line(raw, limit=limit, target=target)
         if text:
             self.recent_replies.append(reply_digest(text))
-            del self.recent_replies[:-1024]
             await self.save_reply_history()
         return text
 
