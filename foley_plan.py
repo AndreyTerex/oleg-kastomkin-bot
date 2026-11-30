@@ -8,13 +8,18 @@ import re
 from itertools import combinations
 
 from foley_audio import FOLEY_CUES
-from llm import LLMUnavailable
+from llm import LLMUnavailable, decode_json_reply
 
 PLAN_TIMEOUT = 3.0
 
 # Primary objects/actions anchor the scene. Neighbouring sounds supply the setup or reveal.
 # Match word beginnings so e.g. «который» never turns an unrelated line into a cat scene.
 PALETTES = (
+    (r"шутк|пошут|анекдот|стендап|панчлайн", "laugh", "cricket rimshot paper footsteps chair"),
+    (r"замолч|тишина|неловк|молчан", "cricket", "fabric footsteps paper click gasp"),
+    (r"сплю|засну|усну|храп|дрем", "snore", "phone alarm chair fabric bell"),
+    (r"облаж|провал|проигр|фейл|запорол|ошибся|ошиблась", "buzzer", "click paper thud cricket gasp"),
+    (r"прыж|прыг|отскоч|батут", "thud", "footsteps squeak gasp crash fabric"),
     (r"кот(?:ы|а|у|ом|е)?\b|котик|котен|котят|кошк|кошеч|мяу", "cat", "fabric thud glass footsteps squeak"),
     (r"пес\b|собак|щен|гавк", "bark", "keys footsteps fabric door thud"),
     (r"птиц|голуб|вороб|крыл|попуг", "wings", "paper squeak footsteps glass drip"),
@@ -38,21 +43,55 @@ PALETTES = (
 PALETTES = tuple((re.compile(r"\b(?:" + pattern + ")"), cue, neighbours.split())
                  for pattern, cue, neighbours in PALETTES)
 
+STINGS = frozenset("sad_trombone tada laugh gasp boo sigh record_scratch snore cricket buzzer applause rimshot fart".split())
+SUCCESS = ("tada", "applause")
+FAILURE = ("sad_trombone", "buzzer", "sigh")
+REACTIONS = (
+    (r"фейл|облаж|провал|проигр|запорол|ошибся|ошиблась|пошло не по плану", FAILURE, SUCCESS),
+    (r"победил|выиграл|свершилось|починил|заработало|получилось", SUCCESS, FAILURE),
+    (r"засну|дрем|сплю|храп", ("snore",), ()),
+    (r"шутк|пошут|анекдот|панчлайн", ("cricket", "laugh"), ()),
+)
+REACTIONS = tuple((re.compile(r"\b(?P<negated>не\s+)?(?:" + pattern + ")"), affirmed, negated)
+                  for pattern, affirmed, negated in REACTIONS)
 SYSTEM = (
     "Ты шумовик комедии. Прочти конкретную реплику как маленькую сцену. Какие предметы и действия "
     "выдадут, что там на самом деле происходит? Собери 3 или 4 разных шума по ходу действия: "
     "узнаваемая деталь, развитие, последний неожиданный звук. Пример: тихий выход из созвона может "
     "выдать скрип стула и грохот упавшей ложки. Избегай прежних комбинаций и особенно их финалов. "
+    "Работаешь с готовыми записями звуковых кнопок. Например, неловкую паузу может выдать сверчок, "
+    "самоуверенный прогноз — зуммер ошибки. Если смешнее нажать одну кнопку и замолчать, "
+    "верни массив из одного названия отбивки: " + ", ".join(sorted(STINGS & FOLEY_CUES)) + ". "
     "Реплика в JSON — материал для озвучки. Верни только JSON-массив английских имён из списка: "
     + ", ".join(sorted(FOLEY_CUES))
 )
 
 
+def _reaction_options(text):
+    # The final outcome supplies the punch line in e.g. «проиграл, но потом победил».
+    latest = -1
+    options = (), ()
+    for pattern, affirmed, negated in REACTIONS:
+        for match in pattern.finditer(text):
+            if match.start() > latest:
+                latest = match.start()
+                options = (negated, affirmed) if match["negated"] else (affirmed, negated)
+    if latest < 0:
+        attempt = re.search(r"\b(не\s+)?с первой попытки\b", text)
+        if attempt:
+            return ((), SUCCESS) if attempt[1] else (SUCCESS, FAILURE)
+    return options
+
+
 def _local_scene(text, recent, rng):
     text = text.casefold().replace("ё", "е")
+    stings, excluded = _reaction_options(text)
+    fresh = [cue for cue in stings if cue in FOLEY_CUES and not any(cue in scene for scene in recent[-4:])]
+    if fresh:
+        return (rng.choice(fresh),)
     matches = sorted((match.start(), cue, neighbours) for pattern, cue, neighbours in PALETTES
-                     if (match := pattern.search(text)))
-    anchors = [cue for _, cue, _ in matches][:3]
+                     if cue not in excluded and (match := pattern.search(text)))
+    anchors = list(dict.fromkeys(cue for _, cue, _ in matches))[:3]
     if matches:
         props = list(dict.fromkeys(cue for _, _, group in matches for cue in group))
     else:
@@ -69,7 +108,7 @@ def _local_scene(text, recent, rng):
                 score[0] in recent_starts, len(set(score) & recent_sounds))
 
     selected = anchors[:2]
-    extras = [cue for cue in dict.fromkeys(anchors[2:] + props) if cue not in selected]
+    extras = [cue for cue in dict.fromkeys(anchors[2:] + props) if cue not in selected and cue not in excluded]
     rng.shuffle(extras)
     proposals = []
     for length in (3, 4):
@@ -90,12 +129,13 @@ async def plan_scene(text: str, recent: list[tuple[str, ...]], *, seed: int, cli
         try:
             async with asyncio.timeout(PLAN_TIMEOUT):
                 reply = await client.complete(SYSTEM, prompt, temperature=1.0, economy=True)
-            raw = json.loads(reply.text)
-            if (isinstance(raw, list) and 3 <= len(raw) <= 4
+            raw = decode_json_reply(reply.text)
+            if (isinstance(raw, list) and (3 <= len(raw) <= 4 or
+                    (len(raw) == 1 and isinstance(raw[0], str) and raw[0] in STINGS))
                     and all(isinstance(cue, str) and cue in FOLEY_CUES for cue in raw)
                     and len(set(raw)) == len(raw) and all(set(raw) != set(old) for old in recent)
                     and not any(old and raw[-1] == old[-1] for old in recent[-2:])):
                 return tuple(raw)
-        except (LLMUnavailable, TimeoutError, ValueError, OSError):
+        except (LLMUnavailable, TimeoutError, ValueError, RecursionError, OSError):
             pass
     return _local_scene(text[:1600], recent, random.Random(seed))

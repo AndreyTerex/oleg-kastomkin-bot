@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -33,6 +34,12 @@ AGENTROUTER_URL = "https://agentrouter.org/v1/chat/completions"
 QUOTA_PAUSE = 6 * 3600.0
 # После успешного обхода сетевого сбоя один раз в минуту снова проверяем прямой маршрут.
 DIRECT_RECHECK_SECONDS = 60.0
+
+
+def decode_json_reply(text: str):
+    """Accept a JSON document with or without a single Markdown code fence."""
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n\s*```\s*", text, re.IGNORECASE | re.DOTALL)
+    return json.loads(fenced[1] if fenced else text)
 
 
 def _message_text(payload: dict) -> str:
