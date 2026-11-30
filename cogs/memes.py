@@ -14,7 +14,8 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 
-from memes import FEEDS, MAX_POST_AGE, TOPICS, Meme, MemeCache
+from llm import LLMUnavailable
+from memes import FEEDS, MAX_POST_AGE, TOPICS, Meme, MemeCache, review_image
 from shared_state import SharedStateError
 from storage import JsonStore
 
@@ -38,6 +39,7 @@ HISTORY_LIMIT = 2048
 HISTORY_SAVE_RETRIES = (2, 10)
 CHAT_CHANCE = 0.015
 QUIZ_CHANCE = 0.25
+REVIEW_SECONDS = 8
 
 
 def current_time() -> datetime:
@@ -54,6 +56,7 @@ class Memes(commands.Cog):
         self.history_dirty = False
         self.history_lock = asyncio.Lock()
         self.pending: set[asyncio.Task] = set()
+        self.review_slots = asyncio.Semaphore(2)
         self.feed_available: bool | None = None
 
     async def cog_load(self) -> None:
@@ -127,16 +130,61 @@ class Memes(commands.Cog):
         excluded = {key[len(prefix):] for key in blocked if key.startswith(prefix)}
         return self.cache.choose(text, now=now, tick=tick, topics=topics, excluded=excluded, any_topic=any_topic)
 
-    def schedule(self, sender, channel, meme: Meme | None, tick: float) -> None:
+    def schedule(self, sender, channel, meme: Meme | None, tick: float, *, author_id, explicit=False,
+                 text="", topics=frozenset(), any_topic=False) -> None:
         self.last_sent = {key: last for key, last in self.last_sent.items() if tick - last < CHANNEL_COOLDOWN}
         self.last_sent[channel.id] = tick
         store = self.history_store() if meme is not None else None
         reservation = f"{channel.guild.id}:{meme.url}" if meme is not None and store is not None else None
         if reservation:
             self.reserved.add(reservation)
-        task = asyncio.create_task(self.send(sender, channel, meme, store, reservation))
+        task = asyncio.create_task(self.review_and_send(sender, channel, meme, store, reservation,
+                                                        author_id, explicit, text, topics, any_topic))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
+
+    async def verdict_for(self, image: str) -> bool | None:
+        cached = self.cache.cached_verdict(image, time.monotonic())
+        if cached is not None:
+            return cached
+        if self.review_slots.locked():
+            return None
+        async with self.review_slots:
+            accepted = await review_image(self.bot.get_cog("Chat").client, image)
+        if accepted is not None:
+            self.cache.remember(image, accepted, time.monotonic())
+        return accepted
+
+    async def review_and_send(self, sender, channel, meme, store, reservation, author_id,
+                              explicit, text, topics, any_topic):
+        def allowed():
+            mode = self.allowed_mode(channel, author_id)
+            return mode == "chatty" or (explicit and mode == "called")
+
+        approved = False
+        try:
+            try:
+                async with asyncio.timeout(REVIEW_SECONDS):
+                    for attempt in range(2):
+                        if not meme or not allowed():
+                            break
+                        verdict = await self.verdict_for(meme.image)
+                        if verdict is True:
+                            approved = True
+                            break
+                        if verdict is None or attempt == 1:
+                            break
+                        self.reserved.discard(reservation)
+                        meme = self.choose(channel, text, tick=time.monotonic(), topics=topics, any_topic=any_topic)
+                        reservation = f"{channel.guild.id}:{meme.url}" if meme is not None else None
+                        if reservation:
+                            self.reserved.add(reservation)
+            except (TimeoutError, aiohttp.ClientError, OSError, LLMUnavailable):
+                pass
+            if allowed() and (approved or explicit):
+                await self.send(sender, channel, meme if approved else None, store, reservation if approved else None)
+        finally:
+            self.reserved.discard(reservation)
 
     async def send(self, sender, channel, meme: Meme | None, store: JsonStore | None, reservation: str | None) -> None:
         kwargs = {"allowed_mentions": discord.AllowedMentions.none()}
@@ -164,9 +212,6 @@ class Memes(commands.Cog):
                 history[reservation] = int((now + MAX_POST_AGE).timestamp())
                 self.history_dirty = True
                 await self.save_history(store)
-        finally:
-            if reservation:
-                self.reserved.discard(reservation)
 
     async def maybe_chat_meme(self, message: discord.Message, *, called: bool) -> bool:
         """True if the meme response replaces the usual chat reply."""
@@ -192,7 +237,8 @@ class Memes(commands.Cog):
         if result is None and not explicit:
             return False
         sender = message.reply if explicit else message.channel.send
-        self.schedule(sender, message.channel, result, tick)
+        self.schedule(sender, message.channel, result, tick, author_id=message.author.id, explicit=explicit,
+                      text=text, any_topic=explicit and not HAS_SUBJECT.search(text))
         return True
 
     async def maybe_quiz_meme(self, channel, *, topic: str, answer: str, winner_id: int | None) -> None:
@@ -203,7 +249,8 @@ class Memes(commands.Cog):
             return
         meme = self.choose(channel, answer, tick=tick, topics=frozenset({topic}))
         if meme:
-            self.schedule(channel.send, channel, meme, tick)
+            self.schedule(channel.send, channel, meme, tick, author_id=winner_id,
+                          text=answer, topics=frozenset({topic}))
 
 
 async def setup(bot: commands.Bot) -> None:

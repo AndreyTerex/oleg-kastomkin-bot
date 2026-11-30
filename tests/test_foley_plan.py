@@ -52,3 +52,44 @@ def test_timeout_falls_back_and_cancels_model(monkeypatch):
     score = asyncio.run(asyncio.wait_for(plan_scene("Будильник разбудил соседей", [], seed=9,
                             client=NS(enabled=True, complete=stuck)), timeout=.3))
     assert "alarm" in score
+
+
+@pytest.mark.parametrize(("phrase", "comedic"), [
+    ("Рассказал шутку, весь чат замолчал", {"cricket", "laugh"}),
+    ("Я сплю на совещании с открытыми глазами", {"snore"}),
+])
+def test_offline_soundboard_picks_a_reaction_to_the_line(phrase, comedic):
+    score = asyncio.run(plan_scene(phrase, [], seed=7))
+    assert set(score) & comedic
+
+
+@pytest.mark.parametrize(("phrase", "wrong"), [
+    ("Не победил", {"tada", "applause"}),
+    ("Так и не заработало", {"tada", "applause"}),
+    ("Всё-таки не проиграл", {"buzzer", "sad_trombone"}),
+    ("Сначала проиграл, но в итоге победил", {"buzzer", "sad_trombone"}),
+    ("Сначала победил, а в финале проиграл", {"tada", "applause"}),
+    ("Я не сплю", {"snore"}),
+])
+def test_offline_reaction_respects_negation_and_final_outcome(phrase, wrong):
+    history = []
+    for seed in range(7):
+        score = asyncio.run(plan_scene(phrase, history, seed=seed))
+        assert not wrong.intersection(score)
+        history.append(score)
+
+
+def test_overlapping_actions_keep_only_one_of_each_sound():
+    for seed in range(5):
+        score = asyncio.run(plan_scene("Прыгнул и упал", [], seed=seed))
+        assert score.count("thud") == 1
+        assert 3 <= len(score) == len(set(score)) <= 4
+
+
+def test_self_contained_punchline_can_play_on_its_own_but_not_twice_in_a_row():
+    client = NS(enabled=True, complete=AsyncMock(return_value=NS(text='```json\n["sad_trombone"]\n```')))
+    text = "Три часа репетировал речь, а микрофон был выключен."
+    first = asyncio.run(plan_scene(text, [], seed=1, client=client))
+    assert first == ("sad_trombone",)
+    second = asyncio.run(plan_scene(text, [first], seed=2, client=client))
+    assert second != first
