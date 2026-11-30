@@ -41,6 +41,7 @@ from lobby_state import RosterError
 import llm_actions
 import lobby_requests
 import role_requests
+import roleplay
 import sweat
 from llm import LLMClient, LLMUnavailable, build_providers
 from memory import Memory
@@ -298,6 +299,8 @@ class Chat(commands.Cog):
                 return
             if QUIET_REQUEST.search(message.content):
                 await self.go_quiet(message)
+                return
+            if await self.handle_roleplay(message):
                 return
             if await self.handle_roles(message):
                 return
@@ -690,6 +693,10 @@ class Chat(commands.Cog):
             ))
         elif mood is not None:
             task_parts.insert(0, persona.SOCIAL_BEAT)
+        role = self.roles().get(message.channel.id)
+        if role is not None:
+            task_parts.insert(0, persona.ROLE_LINE.format(author=role.author, role=role.text,
+                                                          minutes=role.minutes_left()))
 
         sections = [
             section("context", "\n\n".join(facts)),
@@ -762,6 +769,35 @@ class Chat(commands.Cog):
             await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             log.exception("Не удалось ответить в чат")
+
+    def roles(self) -> roleplay.Roles:
+        if not hasattr(self, "_roles"):
+            self._roles = roleplay.Roles()
+        return self._roles
+
+    async def handle_roleplay(self, message: discord.Message) -> bool:
+        """«Олег, отвечай как пират» — временная роль в канале; «Олег, будь собой» — сброс."""
+        text = message.content or ""
+        for member in getattr(message, "mentions", ()):
+            name = getattr(member, "display_name", None) or getattr(member, "name", None)
+            if member.id != self.bot.user.id and name:
+                text = re.sub(rf"<@!?{member.id}>", one_line(name), text)
+        text = re.sub(rf"<@!?{self.bot.user.id}>", " ", text)
+        if roleplay.is_reset(text):
+            dropped = self.roles().clear(message.channel.id)
+            await self.say(message, random.choice(persona.ROLE_OFF_LINES) if dropped else persona.ROLE_NONE_LINE)
+            if dropped:
+                log.info("Роль «%s» в #%s сброшена по просьбе %s", dropped.text, message.channel, message.author)
+            return True
+        parsed = roleplay.parse(text)
+        if parsed is None:
+            return False
+        role_text, minutes = parsed
+        role = self.roles().set(message.channel.id, role_text, one_line(message.author.display_name), minutes)
+        await self.say(message, random.choice(persona.ROLE_ON_LINES).format(role=role.text, minutes=minutes))
+        log.info("Олег играет роль «%s» в #%s %d мин по просьбе %s", role.text, message.channel, minutes,
+                 message.author)
+        return True
 
     async def handle_lobby(self, message: discord.Message) -> bool:
         """«Олег, переведи катаза в основной состав» — меняет состав ближайшего сбора, как кнопки под постом."""
