@@ -46,7 +46,18 @@ QUIZ_CHANCE = 0.2
 GENERATION_TIMEOUT = 25
 SPLASH_URL = "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{champion_id}_0.jpg"
 PICTURE_BYTES = 6 * 1024 * 1024
+MAKE_VERB = re.compile(
+    r"(?<!\w)(?:сделай|сделаешь|нарисуй|запили|замути|сгенерируй|сваргань|придумай|кинь|скинь|пришли|"
+    r"подкинь|покажи|дай|давай|нужен|хочу|хотим)(?!\w)", re.IGNORECASE,
+)
+SELF_WORD = re.compile(r"^(?:меня|себя|мне|себе)$", re.IGNORECASE)
+LOWEST = re.compile(r"(?:низк|худш|меньш|хуже)\w*\s+винрейт|(?:самый|самого)\s+(?:слаб|нуб|рак)", re.IGNORECASE)
+HIGHEST = re.compile(r"(?:высок|лучш|больш)\w*\s+винрейт|(?:самый|самого)\s+(?:потн|сильн|трайхард)",
+                     re.IGNORECASE)
 NO_MODEL_LINE = "Нейросеть сейчас не отвечает — мем придумаю чуть позже."
+BUSY_LINE = "Погоди, ещё рисую прошлый мем ⏳"
+COOLDOWN_LINE = "Дай полминутки, только что нарисовала — потом сделаю ещё."
+VOWELS = "aeiouy"
 OPTED_OUT_LINE = "Про этого человека мемы не делаю — он просил его не трогать."
 
 
@@ -97,13 +108,18 @@ class Memes(commands.Cog):
         mode = self.mode(message.channel, message.author.id)
         if mode not in ("chatty", "called"):
             return False
-        explicit = called and bool(REQUEST.search(text) or (MEME_WORD.search(text) and len(text.split()) <= 3))
+        # «сделай мем про Геру», «про меня мем сделай», «мем про потных?» — глагол может стоять где угодно.
+        explicit = called and bool(REQUEST.search(text) or (MEME_WORD.search(text) and (
+            MAKE_VERB.search(text) or len(text.split()) <= 3 or SUBJECT.search(text))))
         if not explicit and (called or mode != "chatty" or random.random() >= CHAT_CHANCE):
             return False
         now = time.monotonic()
         channel_id = message.channel.id
         wait = REQUEST_COOLDOWN if explicit else CHANNEL_COOLDOWN
         if channel_id in self.busy or now - self.last_sent.get(channel_id, -wait) < wait:
+            if explicit:
+                # Молчание выглядит как сбой — коротко объясняем.
+                await self._say(message, BUSY_LINE if channel_id in self.busy else COOLDOWN_LINE)
             return explicit
         subject = SUBJECT.search(text) if explicit else None
         self.schedule(message.channel, message, subject["subject"] if subject else "", explicit=explicit)
@@ -166,7 +182,7 @@ class Memes(commands.Cog):
         if not people:
             return "Не вижу, про кого тут делать мем, — поболтайте немного, и я придумаю."
         lines = await self._chat_lines(chat, message)
-        named = self._named_target(subject, guild, chat)
+        named = self._named_target(subject, guild, chat, author=getattr(message, "author", None))
         if named is False:
             return OPTED_OUT_LINE
         if named is not None:
@@ -194,15 +210,25 @@ class Memes(commands.Cog):
             f"<order>{order}</order>" if order else "",
             f"<task>{memes.PLAN_TASK}</task>",
         ) if part)
-        reply = await chat.client.complete(persona.PERSONA, prompt, temperature=1.0, economy=not order,
+        # Короткий отдельный system-промпт: длинная персона чата сбивала слабые модели с задачи.
+        reply = await chat.client.complete(memes.SYSTEM, prompt, temperature=0.9, economy=not order,
                                            validate=lambda text: memes.parse_plan(text) is not None)
         plan = memes.parse_plan(reply.text)
         if plan is None:
             return "Не придумалось — попробуй ещё раз."
         first, author = await self._picture(plan.picture, people)
-        second = (await self._picture(plan.picture2, people))[0] if plan.format == "versus" else None
-        if first is None and hero is not None:
-            first, author = await _avatar(hero), hero.display_name
+        # Модель назвала не того или не то («трон», «тапок»): картинка — тот, про кого мем, иначе автор.
+        for fallback in (named, hero, getattr(message, "author", None)):
+            if first is not None:
+                break
+            if fallback is not None and fallback.id in people:
+                first, author = await _avatar(fallback), fallback.display_name
+        if first is None:
+            first, _ = await self._random_champion()
+        second = None
+        if plan.format == "versus":
+            second = (await self._picture(plan.picture2, people))[0] or (await self._random_champion())[0]
+        log.info("Мем: модель %s, %s, картинка «%s»", reply.model, plan.format, plan.picture)
         image = await asyncio.to_thread(memes.render, plan, first, second, author=author)
         return image, plan
 
@@ -231,19 +257,24 @@ class Memes(commands.Cog):
         return lines
 
     @staticmethod
-    def _named_target(subject: str, guild, chat):
-        """Участник из «мем про Геру». None — не участник; False — он просил его не трогать."""
+    def _named_target(subject: str, guild, chat, *, author=None):
+        """Участник из «мем про Геру», «про меня», «про самый низкий винрейт».
+        None — не участник; False — он просил его не трогать."""
         if not subject:
             return None
         ids = [int(value) for value in re.findall(r"<@!?(\d+)>", subject)]
         candidates = [m for m in guild.members if not m.bot]
+        words = re.findall(r"\w+", subject)
+        found = []
         if ids:
             found = [m for m in candidates if m.id == ids[0]]
+        elif words and SELF_WORD.match(words[0]) and author is not None:
+            found = [author]
+        elif LOWEST.search(subject) or HIGHEST.search(subject):
+            found = _stats_extreme(chat, guild, candidates, lowest=bool(LOWEST.search(subject)))
         else:
-            words = re.findall(r"\w+", subject)[:3]
-            found = []
-            for word in words:
-                found = lobby_requests.matching_members(word, candidates)
+            for word in words[:4]:
+                found = _find_members(word, candidates)
                 if len(found) == 1:
                     break
             found = found if len(found) == 1 else []
@@ -251,11 +282,24 @@ class Memes(commands.Cog):
             return None
         return False if chat.opted_out(found[0].id) else found[0]
 
+    async def _random_champion(self) -> tuple[bytes | None, str]:
+        try:
+            champions = await POOL.all()
+        except ChampionsUnavailable:
+            return None, ""
+        champion = random.choice(champions) if champions else None
+        if champion is None:
+            return None, ""
+        return await self._download(SPLASH_URL.format(champion_id=champion.id)), champion.name
+
     async def _picture(self, name: str, people: dict[int, discord.Member]) -> tuple[bytes | None, str]:
         """Аватарка участника из списка или арт чемпиона; иначе None."""
         if not name:
             return None, ""
         key = _norm(name)
+        matched = _find_members(name, list(people.values())) if key else []
+        if len(matched) == 1:
+            return await _avatar(matched[0]), matched[0].display_name
         for member in people.values():
             if key and key in {_norm(member.display_name), _norm(member.name),
                                _norm(getattr(member, "global_name", None) or "")}:
@@ -289,6 +333,30 @@ class Memes(commands.Cog):
             await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             pass
+
+
+def _find_members(name: str, candidates) -> list:
+    """Участник по нику, его первому слову или по-русски склонённому сокращению: «Костю» → «Костяныч (Токс)»."""
+    found = lobby_requests.matching_members(name, candidates)
+    if found:
+        return found
+    key = lobby_requests.normalize(name)
+    stem = key.rstrip(VOWELS)
+    if len(stem) < 4:
+        return []
+    return [m for m in candidates if any(nick.startswith(stem) for nick in lobby_requests.name_keys(m))]
+
+
+def _stats_extreme(chat, guild, candidates, *, lowest: bool) -> list:
+    """Самый низкий или высокий винрейт в кастомках (от 5 каток)."""
+    rated = []
+    for member in candidates:
+        record = chat.player_stats(guild.id, member.id)
+        if record is not None and record.games >= 5 and not chat.opted_out(member.id):
+            rated.append((record.winrate, member))
+    if not rated:
+        return []
+    return [min(rated, key=lambda item: item[0])[1] if lowest else max(rated, key=lambda item: item[0])[1]]
 
 
 async def _avatar(member) -> bytes | None:
