@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
@@ -360,6 +361,66 @@ def test_skips_popular_photo_then_sends_reviewed_game_joke_once(monkeypatch, tmp
         assert list(store.data["meme_history"]) == [f"9:https://bsky.app/profile/{DID}/post/jokegame1"]
         assert vision.complete.await_count == 2
         assert not cog.reserved
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status,mime,size,permanent", [
+    (404, "text/plain", 0, True), (410, "text/plain", 0, True),
+    (200, "text/html", 10, True), (200, "image/jpeg", 512 * 1024 + 1, True),
+    (429, "text/html", 10, False), (503, "text/html", 10, False),
+    (None, "", 0, False),
+])
+def test_bad_thumbnail_skips_only_that_post_and_cdn_outages_remain_retryable(
+    monkeypatch, tmp_path, status, mime, size, permanent,
+):
+    import aiohttp
+    import cogs.memes as module
+
+    calls = []
+    good_image = IMAGE[:-1] + "b"
+
+    def get(url, **kwargs):
+        calls.append(url)
+        if url == IMAGE and status is None:
+            raise aiohttp.ClientConnectionError()
+        code, kind, length = (status, mime, size) if url == IMAGE else (200, "image/jpeg", 31)
+
+        async def chunks(chunk_size):
+            for offset in range(0, length, chunk_size):
+                yield bytes(min(chunk_size, length - offset))
+
+        return nullcontext(NS(status=code, content_type=kind, content=NS(iter_chunked=chunks)))
+
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kw: nullcontext(NS(get=get)))
+    monkeypatch.setattr(module, "current_time", lambda: NOW)
+    vision = NS(providers=[NS(name="gemini", scarce=False)], complete=AsyncMock(return_value=NS(text=JOKE)))
+    chat = NS(store=JsonStore(tmp_path / "oleg.json"), client=vision, mode_for=lambda ch: "called",
+              is_quiet=lambda uid: False, opted_out=lambda uid: False)
+    cog = Memes(NS(get_cog=lambda name: chat))
+    channel = NS(id=2, guild=NS(id=8, me=NS()), permissions_for=lambda me: NS(send_messages=True, embed_links=True))
+    message = NS(content="Олег, скинь мем про игры", mentions=[], author=NS(id=1, bot=False),
+                 channel=channel, reply=AsyncMock())
+    good = entry("jokegame1", "game night", likes=12)
+    good["post"]["embed"]["images"][0]["thumb"] = good_image
+    posts = parse_feed({"feed": [entry("badimage1", "game night", likes=1000), good]}, now=NOW)
+    cog.cache.sources["feed"] = (module.time.monotonic(), posts)
+
+    async def run():
+        assert await cog.maybe_chat_meme(message, called=True)
+        await asyncio.gather(*cog.pending)
+        message.reply.assert_awaited_once()
+        verdict = cog.cache.cached_verdict(IMAGE, module.time.monotonic())
+        if permanent:
+            assert verdict is False
+            assert calls == [IMAGE, good_image]
+            assert message.reply.await_args.kwargs["embed"].image.url == good_image
+            vision.complete.assert_awaited_once()
+        else:
+            assert verdict is None
+            assert calls == [IMAGE]
+            assert "по теме" in message.reply.await_args.args[0]
+            vision.complete.assert_not_awaited()
+
     asyncio.run(run())
 
 

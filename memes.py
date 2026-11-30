@@ -91,11 +91,16 @@ class Meme:
 
 
 async def fetch_thumbnail(url: str) -> tuple[bytes, str] | None:
+    """Return None for unusable media; transient CDN failures remain retryable."""
     if not CDN_IMAGE.fullmatch(url):
         return None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3), trust_env=False) as session:
         async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200 or response.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+            if response.status in (404, 410):
+                return None
+            if response.status != 200:
+                raise aiohttp.ClientError(f"Thumbnail CDN returned HTTP {response.status}")
+            if response.content_type not in {"image/jpeg", "image/png", "image/webp"}:
                 return None
             body = bytearray()
             async for chunk in response.content.iter_chunked(32768):
@@ -110,8 +115,8 @@ async def review_image(client, url: str) -> bool | None:
     if client is None or not any(p.name == "gemini" and not p.scarce for p in client.providers):
         return None
     thumbnail = await fetch_thumbnail(url)
-    if not thumbnail:
-        return None
+    if thumbnail is None:
+        return False
     reply = await client.complete(VISION_SYSTEM, image_message("Evaluate this image.", *thumbnail),
                                   temperature=0, economy=True, only={"gemini"})
     try:
