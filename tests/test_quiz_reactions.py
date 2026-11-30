@@ -120,13 +120,14 @@ def test_timeout_reveals_explanation_and_notifies_meme_cog(tmp_path, monkeypatch
     asyncio.run(run())
 
 
-def test_scheduled_question_shares_manual_expert_selection_and_keeps_other_theme_history(tmp_path, monkeypatch):
+def test_scheduled_question_shares_manual_selection_and_keeps_other_theme_history(tmp_path, monkeypatch):
     cog, channel, q, _, _, _ = fixture(tmp_path, monkeypatch)
     requested = []
-    def expert(recent, *, topic):
+    def local(recent, *, topic):
         requested.append(topic)
         return q
-    monkeypatch.setattr(game.quiz, "expert_question", expert)
+    monkeypatch.setattr(game.quiz, "local_question", local)
+    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
     monkeypatch.setattr(cog, "make_question", game.Quiz.make_question.__get__(cog))
     monkeypatch.setattr(cog, "channel_for", lambda guild: channel)
     monkeypatch.setattr(game.config, "QUIZ_HOURS", "0-24")
@@ -135,7 +136,8 @@ def test_scheduled_question_shares_manual_expert_selection_and_keeps_other_theme
     cog._guild(1)["recent"] = ["science:previous"] + ["games:old"] * game.quiz.HISTORY_LIMIT
     async def run():
         await cog.loop()
-        assert requested == ["mixed"]
+        # Сыгранные темы (наука, игры) уступают ещё не сыгранным.
+        assert len(requested) == 1 and requested[0] in {"lol", "culture", "geography"}
         assert cog.active[channel.id].question is q
         assert cog._guild(1)["recent"] == ["science:previous", "games:old", q.history_key]
         await cog.cog_unload()

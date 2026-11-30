@@ -10,6 +10,8 @@ import quiz
 
 
 def test_mixed_rounds_cover_all_topics_and_keep_working_offline(monkeypatch):
+    from cogs import quiz as game
+    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
     cog = Quiz(None)
 
     async def play():
@@ -33,7 +35,7 @@ def test_single_topic_uses_whole_local_bank_before_repeats(monkeypatch):
 
     async def play():
         history = []
-        for _ in quiz.EXPERT_QUESTIONS["science"]:
+        for _ in quiz.LOCAL_QUESTIONS["science"]:
             q = await cog.make_question("science", history)
             assert q.topic == "science" and q.history_key not in history
             history.append(q.history_key)
@@ -118,16 +120,47 @@ def test_failed_timeout_message_does_not_remove_the_next_round(monkeypatch):
     assert cog.active.get(42) is new
 
 
-@pytest.mark.parametrize("topic", ["mixed", *quiz.TOPICS])
-def test_every_theme_uses_the_expert_bank(topic, monkeypatch):
+@pytest.mark.parametrize("topic", [*quiz.TOPICS])
+def test_every_theme_uses_the_local_bank_when_champions_are_skipped(topic, monkeypatch):
+    from cogs import quiz as game
+    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
     cog = Quiz(None)
     question = object()
     def select(recent, *, topic):
         assert recent == ["lol:previous"] and topic == selected
         return question
     selected = topic
-    monkeypatch.setattr(quiz, "expert_question", select, raising=False)
+    monkeypatch.setattr(quiz, "local_question", select)
     assert asyncio.run(cog.make_question(topic, ["lol:previous"])) is question
+
+
+def test_champion_round_falls_back_to_the_bank_when_data_dragon_is_down(monkeypatch):
+    import aiohttp
+    from cogs import quiz as game
+    monkeypatch.setattr(game, "CHAMPION_SHARE", 1)
+    cog = Quiz(None)
+    monkeypatch.setattr(cog, "_champion_question", AsyncMock(side_effect=aiohttp.ClientConnectionError()))
+    question = asyncio.run(cog.make_question("lol", []))
+    assert question.topic == "lol" and question in quiz.LOCAL_QUESTIONS["lol"]
+
+
+def test_champion_round_comes_from_data_dragon(monkeypatch):
+    from cogs import quiz as game
+    monkeypatch.setattr(game, "CHAMPION_SHARE", 1)
+    cog = Quiz(None)
+    champion = quiz.build_question("title", {"name": "Ари", "id": "Ahri", "title": "Девятихвостая лиса"})
+    monkeypatch.setattr(cog, "_champion_question", AsyncMock(return_value=champion))
+    assert asyncio.run(cog.make_question("lol", [])) is champion
+    assert champion.accepts("ahri") and champion.accepts("Ари")
+
+
+def test_bank_has_medium_questions_with_facts_and_no_olympiad_puzzles():
+    assert not hasattr(quiz, "EXPERT_QUESTIONS")
+    for topic, questions in quiz.LOCAL_QUESTIONS.items():
+        assert len(questions) >= 15, topic
+        assert len({q.history_key for q in questions}) == len(questions)
+        for q in questions:
+            assert q.explanation and q.hint and q.accepts(q.answer) and len(q.text) < 160, q.text
 
 
 def test_optional_slash_choice_and_local_alias_award_only_the_first_answer(tmp_path, monkeypatch):
