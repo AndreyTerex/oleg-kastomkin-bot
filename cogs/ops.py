@@ -32,6 +32,7 @@ from discord.ext import commands, tasks
 
 import config
 import datasync
+import feedback
 import netroute
 from storage import shared_backend
 from utils import NEUTRAL, WARNING
@@ -321,7 +322,7 @@ class Ops(commands.Cog):
 
     # --- /oleg-status --------------------------------------------------------
 
-    def status_embed(self) -> discord.Embed:
+    def status_embed(self, guild_id: int | None = None) -> discord.Embed:
         latency = self.bot.latency * 1000 if self.bot.latency == self.bot.latency else None
         embed = discord.Embed(title="Состояние Олега", color=NEUTRAL)
         embed.add_field(name="Работает", value=f"{uptime_text(time.time() - STARTED_AT)} (с <t:{int(STARTED_AT)}:f>)")
@@ -357,6 +358,9 @@ class Ops(commands.Cog):
             if client.all_blocked():
                 embed.color = WARNING
         embed.add_field(name="Нейросети (по порядку)", value=models[:1024], inline=False)
+        chat = self.bot.get_cog("Chat")
+        if chat is not None and guild_id is not None:
+            embed.add_field(name="Что заходит", value=feedback.summary(chat.store, guild_id)[:1024], inline=False)
 
         status = VPN_CLIENT.status()
         if not status["enabled"]:
@@ -393,7 +397,7 @@ class Ops(commands.Cog):
         if not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("Команда только для администраторов сервера.", ephemeral=True)
             return
-        await interaction.response.send_message(embed=self.status_embed(), ephemeral=True)
+        await interaction.response.send_message(embed=self.status_embed(interaction.guild_id), ephemeral=True)
 
     # --- перенос данных между установками ---------------------------------------
 

@@ -69,7 +69,7 @@ discord.ui.View.on_error = _expired_view_error(discord.ui.View.on_error)
 netroute.install_capped_backoff()
 netroute.install_auto_defer()
 
-EXTENSIONS = ("cogs.roles", "cogs.scrim", "cogs.stats", "cogs.lobby", "cogs.extras", "cogs.chat", "cogs.memes", "cogs.vpn_admin", "cogs.ops", "cogs.health", "cogs.matchday", "cogs.sync", "cogs.profile", "cogs.quiz", "cogs.patchnotes")
+EXTENSIONS = ("cogs.roles", "cogs.scrim", "cogs.stats", "cogs.lobby", "cogs.extras", "cogs.chat", "cogs.feedback", "cogs.memes", "cogs.vpn_admin", "cogs.ops", "cogs.health", "cogs.matchday", "cogs.sync", "cogs.profile", "cogs.quiz", "cogs.patchnotes")
 
 
 class ScrimBot(commands.Bot):

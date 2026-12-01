@@ -18,6 +18,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
+import feedback
 import lobby_requests
 import memes
 import persona
@@ -163,10 +164,17 @@ class Memes(commands.Cog):
                 return
             file = discord.File(io.BytesIO(image), filename="oleg-meme.png")
             if message is not None and explicit:
-                await message.reply(file=file, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                sent = await message.reply(file=file, mention_author=False,
+                                           allowed_mentions=discord.AllowedMentions.none())
             else:
-                await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
+                sent = await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
             self.last_sent[channel.id] = time.monotonic()
+            # Реакции на мем копятся в отзывах (feedback.py): какие форматы и темы заходят этой компании.
+            caption = " / ".join(part for part in (getattr(plan, "hook", ""), plan.top, plan.bottom) if part)
+            if chat is not None and feedback.remember(getattr(chat, "store", None), channel.guild.id, sent, kind="meme",
+                                                      text=caption, channel_id=channel.id, format=plan.format,
+                                                      topic=feedback.topic_of(caption)):
+                await chat.save_reply_history()
             log.info("Мем в #%s: %s, «%s»", channel, plan.format, plan.top)
         except (LLMUnavailable, TimeoutError):
             if explicit:
@@ -204,8 +212,10 @@ class Memes(commands.Cog):
             order = f"Мем заказали про {named.display_name}. Он и должен быть на картинке или в подписи."
         elif subject:
             order = f"Мем заказали на тему: {subject}"
+        taste = feedback.meme_hint(getattr(chat, "store", None), guild.id, memes.FORMATS)
         prompt = "\n\n".join(part for part in (
             f"<people>\n" + "\n".join(facts) + "\n</people>",
+            f"<taste>{taste}</taste>" if taste else "",
             f"<chat>\n" + "\n".join(lines[-20:]) + "\n</chat>" if lines else "",
             f"<order>{order}</order>" if order else "",
             f"<task>{memes.PLAN_TASK}</task>",
