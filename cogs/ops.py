@@ -32,6 +32,7 @@ from discord.ext import commands, tasks
 
 import config
 import datasync
+import netroute
 from storage import shared_backend
 from utils import NEUTRAL, WARNING
 from vpn import VPN_CLIENT
@@ -328,9 +329,13 @@ class Ops(commands.Cog):
         backend = shared_backend(config.DATA_DIR)
         offline = getattr(self.bot, "offline_since", None)
         if backend is not None:
+            strong, why = netroute.strength_cached()
             embed.add_field(name="Данные", value="Общая PostgreSQL-база · " +
                             ("связь потеряна, запись остановлена" if backend.failed else "этот экземпляр владеет записью")
-                            + (" · через VPN бота" if getattr(backend, "via_tunnel", False) else " · напрямую"),
+                            + (" · через VPN бота" if getattr(backend, "via_tunnel", False) else " · напрямую")
+                            + f"\nЭтот экземпляр: {why}"
+                            + ("" if strong or not config.GEMINI_API_KEY else
+                               " — экземпляр с работающим Gemini заберёт базу, когда этот простоит без дела"),
                             inline=False)
         elif offline:
             embed.add_field(name="Данные", value=(
@@ -365,6 +370,8 @@ class Ops(commands.Cog):
             ms = f", {status['latency_ms']:.0f} мс" if status["latency_ms"] is not None else ""
             vpn = f"{status['server']} ({status['country'] or '—'}{ms})"
         embed.add_field(name="VPN", value=vpn, inline=False)
+        routes = "\n".join(netroute.status_lines(self.bot, client))
+        embed.add_field(name="Маршруты", value=routes[:1024], inline=False)
 
         backup = last_backup(config.DATA_DIR)
         embed.add_field(

@@ -17,6 +17,7 @@ from typing import Callable
 import aiohttp
 
 import config
+import netroute
 from vpn import VPN_CLIENT
 
 log = logging.getLogger("scrimbot.llm")
@@ -320,10 +321,11 @@ def build_providers() -> list[Provider]:
 
 def proxy_for(provider: Provider) -> str | None:
     """Прокси запроса. Встроенный VPN не запущен (нет Xray вне Docker) или только что уронил соединение —
-    идём напрямую, а не ждём таймаутов через сломанный сервер."""
+    идём через VPN компьютера, если его включили (netroute.PC_WATCH), иначе напрямую, а не ждём таймаутов
+    через сломанный сервер."""
     if (provider.proxy and provider.proxy == config.VPN_PROXY_URL
             and (not VPN_CLIENT.healthy or VPN_CLIENT.current is None or not VPN_CLIENT.current.api_reachable)):
-        return None
+        return netroute.PC_WATCH.http_proxy
     return provider.proxy
 
 
@@ -498,7 +500,7 @@ class LLMClient:
         user — текст или список частей OpenAI-формата (текст и картинки); only — только эти провайдеры (по имени).
         """
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = netroute.session()  # с запасным DNS: после смены сети Docker DNS молчит
 
         errors: list[str] = []
         failed_routes = set()

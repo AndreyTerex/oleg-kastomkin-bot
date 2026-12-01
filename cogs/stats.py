@@ -341,6 +341,8 @@ class StatsCog(commands.Cog, name="Stats"):
     @app_commands.command(name="coins", description="Твои Олежкины коины (раз в сутки — бонус)")
     @app_commands.guild_only()
     async def coins(self, interaction: discord.Interaction) -> None:
+        # Бонус сохраняется в общую базу (через VPN) — сначала подтверждаем команду, у Discord на это 3 с.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         bonus = self.wallets.claim_daily(interaction.guild.id, interaction.user.id)
         await self.wallets.save()
         balance = self.wallets.balance(interaction.guild.id, interaction.user.id)
@@ -357,7 +359,7 @@ class StatsCog(commands.Cog, name="Stats"):
 
             text += "\n⚔️ Дуэли: " + ", ".join(f"с {other(d)} на {d['amount']}" for d in duels)
         text += "\n-# Ставки — кнопкой «💰 Ставка» в посте кастомки, после раздачи. Дуэль 1 на 1 — /duel."
-        await interaction.response.send_message(text, ephemeral=True)
+        await interaction.followup.send(text, ephemeral=True)
 
     @app_commands.command(name="duel", description="Вызвать игрока на дуэль на коины: решит ближайшая катка друг против друга")
     @app_commands.describe(player="Кого вызываешь", amount="Сколько коинов ставит каждый")

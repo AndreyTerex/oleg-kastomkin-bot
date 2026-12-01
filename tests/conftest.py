@@ -48,3 +48,13 @@ def make_member():
         return FakeMember(user_id, name or f"p{user_id}", [lane_role(key) for key in lanes])
 
     return factory
+
+
+@pytest.fixture(autouse=True)
+def fresh_network_memory(monkeypatch):
+    """Память маршрутов и кеш DNS (netroute) — свои в каждом тесте: рабочий путь базы из одного теста
+    не должен менять порядок подключения в другом."""
+    import netroute
+    monkeypatch.setattr(netroute, "DATABASE", netroute.RouteMemory("Общая база", prefer=(netroute.VPN, netroute.DIRECT)))
+    monkeypatch.setattr(netroute, "DDRAGON", netroute.RouteMemory("Data Dragon"))
+    monkeypatch.setattr(netroute, "DNS", netroute.DnsCache())

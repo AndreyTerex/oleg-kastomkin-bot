@@ -16,6 +16,7 @@ import champions
 import config
 import datasync
 import local_mirror
+import netroute
 from llm import build_providers
 import portraits
 from sync import Sync
@@ -29,11 +30,25 @@ log = logging.getLogger("scrimbot")
 # Как часто резервный экземпляр проверяет, не освободилась ли общая база.
 SHARED_RETRY_SECONDS = 15
 # Бот упал (нет интернета, Discord недоступен, сбой библиотеки) — перезапуск в том же процессе с паузой:
-# 5 с, 10 с, 20 с … до 5 минут. Проработал дольше 10 минут — снова с 5 с. Пауза переживает перезапуск.
+# 5 с, 10 с, 20 с … до минуты. Проработал дольше 10 минут — снова с 5 с. Пауза переживает перезапуск.
+# Не дольше минуты: пропадание сети при включении VPN на компьютере длится секунды, а не часы.
 RESTART_DELAY_ENV = "OLEG_RESTART_DELAY"
 RESTART_DELAY_MIN = 5
-RESTART_DELAY_MAX = 300
+RESTART_DELAY_MAX = 60
 RESTART_RESET_AFTER = 600
+# Сильный экземпляр (у него работает Gemini) главнее в общей базе (PREFER_STRONG_INSTANCE=0 — выключить):
+# слабый, увидев, что база освободилась после владельца с Gemini (тот, например, перезапускается после обновления),
+# ждёт ещё WEAK_GRACE_SECONDS, чтобы сильный вернулся первым; сильный резервный забирает базу у слабого владельца,
+# простаивающего дольше TAKEOVER_IDLE_SECONDS (не чаще раза в TAKEOVER_COOLDOWN).
+WEAK_GRACE_SECONDS = 45
+TAKEOVER_IDLE_SECONDS = 90
+TAKEOVER_COOLDOWN = 1800
+# Простаивающую сессию владельца сервер закрывает через 3 минуты, и замок достаётся резервному экземпляру. Сильный
+# владелец, рядом с которым замечен второй экземпляр, раз в KEEPALIVE_SECONDS шлёт лёгкий запрос, чтобы базу не
+# подхватил слабый, — KEEPALIVE_HOURS после последнего признака второго экземпляра. Без второго экземпляра запросов
+# по таймеру нет (Neon спокойно засыпает).
+KEEPALIVE_SECONDS = 150
+KEEPALIVE_HOURS = 12
 
 
 def _expired_view_error(original):
@@ -48,6 +63,9 @@ def _expired_view_error(original):
 
 
 discord.ui.View.on_error = _expired_view_error(discord.ui.View.on_error)
+# Переподключение к Discord — не дольше 15 с, а кнопки сами подтверждают нажатие, если обработчик задумался.
+netroute.install_capped_backoff()
+netroute.install_auto_defer()
 
 EXTENSIONS = ("cogs.roles", "cogs.scrim", "cogs.stats", "cogs.lobby", "cogs.extras", "cogs.chat", "cogs.memes", "cogs.vpn_admin", "cogs.ops", "cogs.matchday", "cogs.sync", "cogs.profile", "cogs.quiz", "cogs.patchnotes")
 
@@ -74,17 +92,41 @@ class ScrimBot(commands.Bot):
         # Постоянный ID этого бота в базе (shared_state.local_instance_id).
         self.shared_instance: str | None = None
         self.shared_other_owner = False
+        # Почему этот экземпляр владеет базой или ждёт в резерве — для /oleg-status.
+        self.shared_role: str | None = None
+        self.last_takeover: float | None = None  # monotonic() на свежей машине меньше TAKEOVER_COOLDOWN — не 0
+        # Когда (monotonic) последний раз видели второй экземпляр на той же базе.
+        self.saw_other_instance: float | None = None
+        self.keepalive_task: asyncio.Task | None = None
 
     async def login(self, token: str) -> None:
+        netroute.bind_loop(asyncio.get_running_loop())
+        netroute.PC_WATCH.start()
         # Начальный поиск мешает входу только когда Discord явно настроен через VPN.
         if config.VPN_FOR_DISCORD:
             await VPN_CLIENT.start()
             if VPN_CLIENT.ready:
-                self.http.proxy = config.VPN_PROXY_URL
                 log.info("Discord подключается через VPN")
         else:
             await VPN_CLIENT.start(background=True)
+        # Запасной DNS и смена маршрута Discord (напрямую ↔ VPN бота ↔ VPN компьютера) — до первого запроса.
+        netroute.DISCORD.attach(self)
+        netroute.on_network_change(self.network_changed)
         await super().login(token)
+
+    async def network_changed(self, reason: str) -> None:
+        """Сеть поменялась (VPN компьютера включили/выключили, пропал DNS): VPN бота перепроверит серверы, а
+        соединение с базой переподключится сейчас, а не на первом нажатии кнопки (у Discord на ответ 3 с)."""
+        if VPN_CLIENT.started:
+            VPN_CLIENT.wakeup.set()
+        backend = getattr(self, "shared_state", None)
+        if backend is None or backend.failed:
+            return
+        await asyncio.sleep(2)
+        try:
+            await backend.arun("ping")
+        except Exception as error:
+            log.warning("Общая база после смены сети (%s) не ответила: %s", reason, type(error).__name__)
 
     async def acquire_shared(self, SharedState, SharedStateError, bounded_call):
         """Право записи в общую базу, или None — база недоступна, работаем на локальных файлах.
@@ -98,15 +140,18 @@ class ScrimBot(commands.Bot):
         waited = 0
         unreachable_since: float | None = None
         offline_refused_logged: float | None = None  # monotonic() считает от загрузки системы — не 0
+        holder_was_strong = grace_done = False
         while True:
             connection_done = threading.Event()
+            strong, why = await netroute.gemini_strength()
             try:
                 tunnel = VPN_CLIENT.database_port()
                 instance = self.shared_instance
                 def connect():
                     try:
                         return SharedState(config.DATABASE_URL, config.SHARED_STATE_KEY, config.DATA_DIR,
-                                           datasync.SYNC_FILES, tunnel_port=tunnel, instance_id=instance)
+                                           datasync.SYNC_FILES, tunnel_port=tunnel, instance_id=instance,
+                                           app_suffix=None)
                     finally:
                         connection_done.set()
                 backend = await bounded_call(
@@ -147,14 +192,30 @@ class ScrimBot(commands.Bot):
             else:
                 unreachable_since = None
                 try:
+                    if config.PREFER_STRONG_INSTANCE and holder_was_strong and not strong and not grace_done:
+                        # Базой владел экземпляр с Gemini, а у этого его нет: даём сильному (перезапуск после
+                        # обновления, смена сети) вернуться первым. Владелец был без Gemini — берём базу сразу.
+                        grace_done = True
+                        if await backend.arun("holder") is None:
+                            await backend.aclose()
+                            log.info("Общая база освободилась. У этого экземпляра %s — жду ещё %d с: если рядом "
+                                     "есть экземпляр с Gemini, базу заберёт он", why, WEAK_GRACE_SECONDS)
+                            await asyncio.sleep(WEAK_GRACE_SECONDS)
+                            waited += WEAK_GRACE_SECONDS
+                            continue
                     if await backend.arun("acquire"):
-                        log.info("Общая база: подключение %s", self.route_name(backend))
+                        log.info("Общая база: подключение %s; этот экземпляр: %s", self.route_name(backend), why)
                         if waited:
                             log.info("Общая база освободилась после %d с ожидания", waited)
+                        self.shared_role = f"владеет записью ({why})"
                         return backend
+                    grace_done = False
+                    self.saw_other_instance = time.monotonic()
                     # Отказ в праве записи уже подтверждён, даже если запрос имени владельца зависнет.
                     self.shared_other_owner = True
                     await self.note_other_owner()
+                    if strong and await self.take_over_weak(backend, why):
+                        return backend
                     try:
                         holder = await backend.arun("lock_holder")
                     except SharedStateError:
@@ -173,17 +234,46 @@ class ScrimBot(commands.Bot):
                     log.warning("Общая база: не удалось проверить право записи (%s). Жду базу.", error)
                     await asyncio.sleep(SHARED_RETRY_SECONDS)
                     continue
+                holder_strong = holder_was_strong = holder_is_strong(holder)
+                plan = ""
+                if config.PREFER_STRONG_INSTANCE and strong and not holder_strong:
+                    plan = (f" У того экземпляра Gemini не отмечен, а у этого {why}: заберу базу, как только он "
+                            f"простоит {TAKEOVER_IDLE_SECONDS} с без дела.")
                 message = (
-                    f"Общей базой владеет другой экземпляр бота: {holder}. Жду в резерве, проверяю раз в "
-                    f"{SHARED_RETRY_SECONDS} с. Если второго бота нет — это оборванное подключение, "
-                    f"база закроет его сама за {IDLE_SESSION_TIMEOUT_MS // 60000} мин."
+                    f"Общей базой владеет другой экземпляр бота: {holder}"
+                    f" ({'с Gemini' if holder_strong else 'без Gemini'}). Этот экземпляр: {why}.{plan} "
+                    f"Жду в резерве, проверяю раз в {SHARED_RETRY_SECONDS} с. Если второго бота нет — это "
+                    f"оборванное подключение, база закроет его сама за {IDLE_SESSION_TIMEOUT_MS // 60000} мин."
                 )
+                self.shared_role = "в резерве: базой владеет " + holder.split(",")[0]
                 # Новое подключение на каждую попытку: простаивающее сервер всё равно закроет.
                 await backend.aclose()
             if waited == 0 or waited % 300 < SHARED_RETRY_SECONDS:
                 log.warning("%s", message)
             await asyncio.sleep(SHARED_RETRY_SECONDS)
             waited += SHARED_RETRY_SECONDS
+
+    async def take_over_weak(self, backend, why: str) -> bool:
+        """Этот экземпляр сильный (работает Gemini), а базой владеет слабый и простаивает: забираем базу.
+        Единственный владелец сохраняется — замок общий, слабый при следующем событии увидит чужой замок,
+        ничего не запишет и уйдёт в резерв. Не чаще раза в TAKEOVER_COOLDOWN: без «пинг-понга»."""
+        if not config.PREFER_STRONG_INSTANCE or (
+                self.last_takeover is not None and time.monotonic() - self.last_takeover < TAKEOVER_COOLDOWN):
+            return False
+        from shared_state import SharedStateError
+        try:
+            taken = await backend.arun("take_over_idle", "oleg:%", netroute.STRONG_MARK, TAKEOVER_IDLE_SECONDS)
+        except SharedStateError as error:
+            log.warning("Общая база: забрать право записи у слабого экземпляра не вышло (%s)", error)
+            return False
+        if not taken:
+            return False
+        self.last_takeover = time.monotonic()
+        self.shared_other_owner = False
+        log.warning("Общая база: забрал право записи у экземпляра без Gemini — он простаивал дольше %d с, а у этого "
+                    "экземпляра %s. Тот уйдёт в резерв сам.", TAKEOVER_IDLE_SECONDS, why)
+        self.shared_role = f"владеет записью — забрал у экземпляра без Gemini ({why})"
+        return True
 
     async def offline_allowed(self, explain: bool = False):
         if self.shared_other_owner:
@@ -276,9 +366,24 @@ class ScrimBot(commands.Bot):
         backend.runtime = True
         self.shared_state = backend
         configure_shared(backend)
+        self.keepalive_task = asyncio.create_task(self.keep_strong_ownership(backend))
         from shared_discord import install_discord_guard
         install_discord_guard(self, backend)
         return True
+
+    async def keep_strong_ownership(self, backend) -> None:
+        """Сильный владелец (работает Gemini) не отдаёт базу слабому из-за простоя: см. KEEPALIVE_SECONDS."""
+        while not backend.failed:
+            await asyncio.sleep(KEEPALIVE_SECONDS)
+            seen = self.saw_other_instance
+            if (not config.PREFER_STRONG_INSTANCE or seen is None
+                    or time.monotonic() - seen > KEEPALIVE_HOURS * 3600 or not netroute.strength_cached()[0]):
+                continue
+            try:
+                await backend.arun("ping")
+            except Exception as error:
+                log.warning("Общая база: поддержать подключение не вышло (%s)", type(error).__name__)
+                return
 
     async def go_offline(self) -> None:
         """База недоступна: работаем на локальной копии и ждём, когда база вернётся."""
@@ -364,8 +469,12 @@ class ScrimBot(commands.Bot):
                 log.exception("Не удалось выложить снимок данных при выключении")
         if self.database_watch is not None and self.database_watch is not asyncio.current_task():
             self.database_watch.cancel()
+        if self.keepalive_task is not None:
+            self.keepalive_task.cancel()
         await champions.POOL.close()
         await portraits.close()
+        await netroute.PC_WATCH.stop()
+        netroute.DNS.save(force=True)
         await VPN_CLIENT.close()
         try:
             await super().close()
@@ -381,8 +490,13 @@ class ScrimBot(commands.Bot):
         return
 
     async def on_ready(self) -> None:
-        log.info("Бот в сети: %s (серверов: %d)", self.user, len(self.guilds))
+        netroute.DISCORD.gateway_connected()
+        log.info("Бот в сети: %s (серверов: %d), Discord — %s", self.user, len(self.guilds),
+                 netroute.DISCORD.describe())
         await self.change_presence(activity=discord.Game("скримы LoL · /scrim"))
+
+    async def on_resumed(self) -> None:
+        netroute.DISCORD.gateway_connected()
 
     async def on_tree_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -411,6 +525,11 @@ class ScrimBot(commands.Bot):
             color=WARNING,
         )
         await respond(interaction, embed=embed)
+
+
+def holder_is_strong(holder: str) -> bool:
+    """В имени подключения владельца базы есть метка силы (netroute.STRONG_MARK): у него работает Gemini."""
+    return netroute.STRONG_MARK.strip() in holder.split(",")[0].split()
 
 
 def restart(delay: int = 0) -> None:
