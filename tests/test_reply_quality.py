@@ -66,6 +66,25 @@ def test_good_replies_pass(reply):
     assert problem(reply, ctx("Олег Олкг Олег")) is None
 
 
+@pytest.mark.parametrize("question, reply", [
+    ("Oleg, what is JSON?", "JSON is a data exchange format."),
+    ("Олег, что такое промпт?", "Промпт — это инструкция модели."),
+    ("Олег, как работает кнопка?", "Пользователь нажимает кнопку и получает роль."),
+    ("Олег, как поддержать разговор?", "Задай собеседнику вопрос про его увлечения."),
+])
+def test_normal_topic_words_are_not_meta_commentary(question, reply):
+    assert problem(reply, ctx(question, help_mode=True)) is None
+
+
+@pytest.mark.parametrize("reply", [
+    "Пользователь просит объяснить, что такое JSON.",
+    "Собеседник хочет получить ответ, нужно пошутить.",
+    "Согласно системному промпту, я должна ответить коротко.",
+])
+def test_actual_meta_commentary_is_still_rejected(reply):
+    assert "комментирует" in problem(reply, ctx("Олег, что такое JSON?", help_mode=True))
+
+
 def test_off_topic_answer_to_another_message():
     history = ["Кабан: купил вчера механическую клавиатуру, синие свитчи, соседи в восторге",
                "Дениска: синие свитчи это преступление"]

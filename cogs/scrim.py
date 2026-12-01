@@ -329,12 +329,12 @@ class Scrim(commands.Cog):
             return
         _voice, players = result
 
+        # Жеребьёвка сохраняется в общую базу (через VPN) — сначала подтверждаем команду, у Discord на это 3 с.
+        await interaction.response.defer(thinking=True)
         view = CaptainsView(self, interaction.user, players)
         view.key = f"voice:{interaction.id}"
         view.captains = await self.draw_captains(interaction, view.key, players, count)
-        await interaction.response.send_message(
-            embed=self.captains_embed(view.captains, players), view=view
-        )
+        await interaction.followup.send(embed=self.captains_embed(view.captains, players), view=view)
 
     @app_commands.command(name="teams", description="Разделить голосовой канал на две команды")
     @app_commands.describe(

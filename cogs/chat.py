@@ -35,6 +35,8 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
+import feedback
+import health
 import persona
 from cogs.lobby import KIND_SCRIM, KIND_TITLES
 from lobby_state import RosterError
@@ -521,9 +523,12 @@ class Chat(commands.Cog):
             return
         try:
             # Настроение может продолжаться; приём меняется, чтобы шутки не шли под копирку.
-            mood = pick_mood(message.content, state.last_mood)
+            # Что заходило этой компании, выпадает чаще (feedback.py), но не всегда — иначе Олег залипнет.
+            guild_id = getattr(message.guild, "id", None)
+            mood = pick_mood(message.content, state.last_mood, bias=feedback.factors(self.store, guild_id, "mood"))
             state.last_mood = mood[0]
-            tactic = pick_tactic(message.content, state.last_tactic)
+            tactic = pick_tactic(message.content, state.last_tactic,
+                                 bias=feedback.factors(self.store, guild_id, "tactic"))
             state.last_tactic = tactic[0]
             prompt, openings = await self.build_prompt(
                 message, called=called, mood=mood, tactic=tactic, help_mode=help_mode,
@@ -602,11 +607,18 @@ class Chat(commands.Cog):
             elapsed = (sent_at - message.created_at).total_seconds() if isinstance(sent_at, datetime) else None
             log.info("Олег ответил (%s, %d токенов), генерация %.2f с%s", reply.model, reply.tokens,
                      generation_seconds, f", от сообщения до отправки {elapsed:.2f} с" if elapsed is not None else "")
+            # Настроение и приём попадают в запрос, только когда вместо SOCIAL_BEAT стоит MOOD_LINE.
+            styled = {"mood": mood[0], "tactic": tactic[0]} if persona.SOCIAL_BEAT not in prompt else {}
+            feedback.remember(self.store, guild_id, sent, kind="chat", text=text, channel_id=message.channel.id,
+                              topic=feedback.topic_of(message.content), **styled)
             await self.save_reply_history()
         except asyncio.TimeoutError:
             if called:
+                health.chat_failure()
                 await self.notice_outage(message)
         except LLMUnavailable as error:
+            if called:
+                health.chat_failure()
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
                 if called and not self.sleep_announced:
@@ -701,6 +713,9 @@ class Chat(commands.Cog):
             task_parts.append(persona.BARE_CALL)
         if openings:
             task_parts.append(persona.AVOID_OPENINGS.format(openings=", ".join(f"«{o}…»" for o in sorted(openings))))
+        taste = "" if help_mode else feedback.prompt_hint(self.store, getattr(message.guild, "id", None))
+        if taste:
+            task_parts.append(taste)
         task_parts.append(persona.REPLY_FORMAT)
         if called:
             task_parts.append(persona.ACTIONS)
@@ -1363,9 +1378,11 @@ class Chat(commands.Cog):
     @app_commands.describe(minutes="Сколько минут молчать (5–240, по умолчанию 60)")
     @app_commands.guild_only()
     async def quiet(self, interaction: discord.Interaction, minutes: app_commands.Range[int, 5, 240] = 60) -> None:
+        # Сохранение идёт в общую базу (через VPN) — сначала подтверждаем команду, у Discord на это 3 с.
+        await interaction.response.defer(thinking=True)
         self.store.data.setdefault("quiet_until", {})[str(interaction.channel_id)] = time.time() + minutes * 60
         await self.store.save()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             random.choice(persona.QUIET_LINES).format(minutes=minutes),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1376,9 +1393,10 @@ class Chat(commands.Cog):
         if not self.is_quiet(interaction.channel_id):
             await respond(interaction, persona.NOT_MUTED)
             return
+        await interaction.response.defer(thinking=True)
         self.store.data.setdefault("quiet_until", {}).pop(str(interaction.channel_id), None)
         await self.store.save()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             random.choice(persona.UNQUIET_LINES), allowed_mentions=discord.AllowedMentions.none()
         )
 
@@ -1394,6 +1412,7 @@ class Chat(commands.Cog):
     @app_commands.default_permissions(manage_channels=True)
     @app_commands.guild_only()
     async def set_mode(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         channel_id = str(interaction.channel_id)
         self.store.data.setdefault("modes", {})[channel_id] = mode.value
         self.store.data.setdefault("quiet_until", {}).pop(channel_id, None)
@@ -1427,6 +1446,7 @@ class Chat(commands.Cog):
             if not interaction.user.guild_permissions.manage_guild:
                 await respond(interaction, "Общие факты о сервере стирают только те, у кого есть «Управлять сервером».")
                 return
+            await interaction.response.defer(ephemeral=True, thinking=True)
             count = await self.memory.forget(interaction.guild.id, None)
             await respond(interaction, f"Забыл общих фактов о сервере: {count}.")
             return
@@ -1434,12 +1454,14 @@ class Chat(commands.Cog):
         if member.id != interaction.user.id and not interaction.user.guild_permissions.manage_roles:
             await respond(interaction, persona.FORGET_FORBIDDEN)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         count = await self.memory.forget(interaction.guild.id, member.id)
         await respond(interaction, f"Забыл про {member.display_name} фактов: {count}.")
 
     @app_commands.command(name="oleg-ignore-me", description="Попросить Олега не подкалывать вас (или снова разрешить)")
     @app_commands.guild_only()
     async def ignore_me(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         optout: list[int] = self.store.data.setdefault("optout", [])
         if interaction.user.id in optout:
             optout.remove(interaction.user.id)
@@ -1630,23 +1652,27 @@ def opening(text: str) -> str:
     return " ".join(words[:2])
 
 
-def pick_mood(text: str, last: str) -> tuple[str, str]:
-    """Подходящий оттенок характера с инерцией предыдущего настроения."""
-    return _pick(persona.MOODS, persona.MOOD_TRIGGERS, text, last)
+def pick_mood(text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
+    """Подходящий оттенок характера с инерцией предыдущего настроения.
+
+    bias — множители весов из отзывов компании (feedback.factors): что заходило, выпадает чаще.
+    """
+    return _pick(persona.MOODS, persona.MOOD_TRIGGERS, text, last, bias)
 
 
-def pick_tactic(text: str, last: str) -> tuple[str, str]:
+def pick_tactic(text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
     """Что Олег делает в реплике (провокатор, подначка…) — по тем же правилам, что и настроение."""
-    return _pick(persona.TACTICS, persona.TACTIC_TRIGGERS, text, last)
+    return _pick(persona.TACTICS, persona.TACTIC_TRIGGERS, text, last, bias)
 
 
-def _pick(choices, triggers, text: str, last: str) -> tuple[str, str]:
+def _pick(choices, triggers, text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
     options, weights = [], []
     for mood in choices:
         name = mood[0]
         if name == last and choices is persona.TACTICS:
             continue
         weight = persona.TACTIC_WEIGHTS.get(name, 1.0) if choices is persona.TACTICS else 1.0
+        weight *= (bias or {}).get(name, 1.0)
         if name == last and choices is persona.MOODS:
             weight *= 2.5
         trigger = triggers.get(name)

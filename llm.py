@@ -18,6 +18,8 @@ from typing import Callable
 import aiohttp
 
 import config
+import health
+import netroute
 from vpn import VPN_CLIENT
 
 log = logging.getLogger("scrimbot.llm")
@@ -322,10 +324,11 @@ def build_providers() -> list[Provider]:
 
 def proxy_for(provider: Provider) -> str | None:
     """Прокси запроса. Встроенный VPN не запущен (нет Xray вне Docker) или только что уронил соединение —
-    идём напрямую, а не ждём таймаутов через сломанный сервер."""
+    идём через VPN компьютера, если его включили (netroute.PC_WATCH), иначе напрямую, а не ждём таймаутов
+    через сломанный сервер."""
     if (provider.proxy and provider.proxy == config.VPN_PROXY_URL
             and (not VPN_CLIENT.healthy or VPN_CLIENT.current is None or not VPN_CLIENT.current.api_reachable)):
-        return None
+        return netroute.PC_WATCH.http_proxy
     return provider.proxy
 
 
@@ -562,13 +565,19 @@ class LLMClient:
         if priority is None:
             priority = AMBIENT if economy else REQUEST
         try:
-            return await asyncio.wait_for(
+            reply = await asyncio.wait_for(
                 self._complete(system, user, temperature=temperature, validate=validate, only=only,
                                priority=priority),
                 timeout=config.LLM_REPLY_TIMEOUT,
             )
         except asyncio.TimeoutError as error:
+            health.llm_failure("истекло время ожидания ответа")
             raise LLMUnavailable("истекло время ожидания ответа") from error
+        except LLMUnavailable as error:
+            health.llm_failure(str(error))
+            raise
+        health.llm_reply(reply.model)
+        return reply
 
     async def _complete(
         self,
@@ -588,9 +597,10 @@ class LLMClient:
         user — текст или список частей OpenAI-формата (текст и картинки); only — только эти провайдеры (по имени).
         """
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = netroute.session()  # с запасным DNS: после смены сети Docker DNS молчит
 
         economy = priority >= AMBIENT
+        budget_priority = priority
         errors: list[str] = []
         failed_routes = set()
         waiting_for_route = []
@@ -641,13 +651,14 @@ class LLMClient:
                         waiting_for_route.append(provider)
                     continue
             result = await self._try_route(provider, first, system, user, temperature, validate, errors, failed_routes,
+                                           priority=budget_priority,
                                            timeout=attempt.deadline - loop.time(),
                                            direct_fallback=first is not None and not skip_direct)
             if result in (_ROUTE_FAILED, _REGION_BLOCKED):
                 fallback = None if first else proxy_for(provider)
                 if first or fallback:
                     result = await self._try_route(provider, fallback, system, user, temperature, validate, errors,
-                                                   failed_routes)
+                                                   failed_routes, priority=budget_priority)
                 if result in (_ROUTE_FAILED, _REGION_BLOCKED):
                     prefer_new_backend = True
                     if provider.proxy and provider.proxy == config.VPN_PROXY_URL:
@@ -664,9 +675,10 @@ class LLMClient:
                 self.note_rejection(provider.label)
                 errors.append(f"{provider.label}: {_REJECTED}")
                 stronger_than = strength(provider)
-                if held and priority < AMBIENT:
+                if priority < AMBIENT:
                     # Бракованный ответ на обращение — повод потратить резерв на ступень важнее.
-                    pending.extend(_Attempt(p) for p in held if self.budget_allows(p, priority - 1))
+                    budget_priority = max(DIRECT, priority - 1)
+                    pending.extend(_Attempt(p) for p in held if self.budget_allows(p, budget_priority))
                     held = []
                 continue
             if result != _OVERLOADED:
@@ -699,7 +711,8 @@ class LLMClient:
                 if self._blocked_until.get(provider.label, 0) > time.time():
                     continue
                 if proxy := proxy_for(provider):
-                    result = await self._try_route(provider, proxy, system, user, temperature, validate, errors, failed_routes)
+                    result = await self._try_route(provider, proxy, system, user, temperature, validate, errors,
+                                                   failed_routes, priority=budget_priority)
                     if isinstance(result, Reply):
                         self.last_reply = LastReply(result.model, time.time(), priority, rejected)
                         return result
@@ -726,15 +739,24 @@ class LLMClient:
         log.warning("%s зависает %d раз подряд — пропускаем её %.0f с", provider.label, stalls, pause)
 
     async def _try_route(self, provider, proxy, system, user, temperature, validate, errors, failed_routes,
-                         *, timeout=None, direct_fallback=False):
+                         *, timeout=None, direct_fallback=False, priority=REQUEST):
         managed = bool(proxy and proxy == config.VPN_PROXY_URL)
         active = VPN_CLIENT.current if managed else None
         route = (provider.name, proxy, active.fingerprint if active else None)
         if route in failed_routes:
             return _ROUTE_FAILED
+
+        async def counted_ask():
+            # Проверка и увеличение счётчика идут без передачи управления: другой запрос, повтор
+            # или запасной маршрут не могут потратить уже зарезервированный остаток.
+            if not self.budget_allows(provider, priority):
+                return f"{provider.label}: остаток сохранён для более важных запросов"
+            await self.count_request(provider.label)
+            return await self._ask(provider, system, user, temperature, validate, proxy)
+
         try:
             result = await asyncio.wait_for(
-                self._ask(provider, system, user, temperature, validate, proxy),
+                counted_ask(),
                 timeout=min(provider.timeout, config.LLM_PROVIDER_TIMEOUT) if timeout is None else timeout,
             )
             if direct_fallback and result == _OVERLOADED:
@@ -791,7 +813,6 @@ class LLMClient:
             **provider.options,
         }
         headers = {"Authorization": f"Bearer {provider.api_key}", "X-Title": "Oleg Kastomkin"}
-        await self.count_request(provider.label)
         if proxy and proxy == config.VPN_PROXY_URL and _vpn_unavailable(provider):
             return _ROUTE_FAILED
         try:

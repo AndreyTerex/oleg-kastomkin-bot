@@ -9,7 +9,7 @@ import config
 import llm
 from llm import AMBIENT, DIRECT, REQUEST, LLMClient, Provider
 from storage import JsonStore
-from tests.test_llm import _FakeSession, _ok
+from tests.test_llm import _FakeResponse, _FakeSession, _ok
 
 FLASH = Provider(name="gemini", url="u", api_key="k", model="gemini-3.6-flash", scarce=True)
 FLASH_2 = Provider(name="gemini", url="u", api_key="k", model="gemini-3.8-flash", scarce=True)
@@ -152,3 +152,53 @@ def test_status_shows_last_model_and_strong_budget(tmp_path, monkeypatch):
     assert last_reply_text(client) == "`gemini:gemini-3.6-flash` <t:1700000000:R> · прямой вопрос · до этого забраковала 1"
     assert budget_lines(client) == ["`gemini-3.6-flash` — осталось ~16 из 20, 10 держу для вопросов"]
     assert usage_hint(LITE, 3, rejected=2) == "3/500 сегодня · брак 2"
+
+
+def test_concurrent_requests_cannot_spend_the_reserved_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm, "day_left", lambda now=None: 1.0)
+    client = _client(tmp_path, [WEAK, LITE, GROQ], {LITE.label: 249})
+
+    async def run():
+        ready = asyncio.Event()
+        weak_calls = 0
+
+        class WaitForBoth(_FakeResponse):
+            async def json(self, **kwargs):
+                await ready.wait()
+                return await super().json(**kwargs)
+
+        class Session(_FakeSession):
+            def post(self, url, **kwargs):
+                nonlocal weak_calls
+                model = kwargs["json"]["model"]
+                self.calls.append(model)
+                if model == WEAK.model:
+                    weak_calls += 1
+                    if weak_calls == 2:
+                        ready.set()
+                    return WaitForBoth(400, {"error": {"message": "bad request"}})
+                return _FakeResponse(*_ok("ответ"))
+
+        client._session = Session([])
+        replies = await asyncio.gather(*(client.complete("s", "u") for _ in range(2)))
+        assert len(replies) == 2
+        assert client._session.calls.count(LITE.model) == 1
+        assert client._session.calls.count(GROQ.model) == 1
+        assert client.requests_today(LITE.label) == 250
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [(503, {}), (200, TimeoutError())], ids=["retry", "route-fallback"])
+def test_retries_and_routes_recheck_budget(tmp_path, monkeypatch, failure):
+    from dataclasses import replace
+
+    monkeypatch.setattr(llm, "day_left", lambda now=None: 1.0)
+    monkeypatch.setattr(llm, "OVERLOAD_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(config, "LLM_OVERLOAD_RETRIES", 1)
+    client = _client(tmp_path, [replace(LITE, proxy="http://proxy.invalid:8123")], {LITE.label: 249})
+    client._session = _FakeSession([failure, _ok("резерв потрачен")])
+    with pytest.raises(llm.LLMUnavailable):
+        asyncio.run(client.complete("s", "u"))
+    assert client._session.calls == [LITE.model]
+    assert client.requests_today(LITE.label) == 250

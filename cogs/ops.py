@@ -33,6 +33,8 @@ from discord.ext import commands, tasks
 import config
 import datasync
 from llm import PRIORITY_TITLES, REQUEST, daily_limit, reserve
+import feedback
+import netroute
 from storage import shared_backend
 from utils import NEUTRAL, WARNING
 from vpn import VPN_CLIENT
@@ -344,7 +346,7 @@ class Ops(commands.Cog):
 
     # --- /oleg-status --------------------------------------------------------
 
-    def status_embed(self) -> discord.Embed:
+    def status_embed(self, guild_id: int | None = None) -> discord.Embed:
         latency = self.bot.latency * 1000 if self.bot.latency == self.bot.latency else None
         embed = discord.Embed(title="Состояние Олега", color=NEUTRAL)
         embed.add_field(name="Работает", value=f"{uptime_text(time.time() - STARTED_AT)} (с <t:{int(STARTED_AT)}:f>)")
@@ -352,9 +354,13 @@ class Ops(commands.Cog):
         backend = shared_backend(config.DATA_DIR)
         offline = getattr(self.bot, "offline_since", None)
         if backend is not None:
+            strong, why = netroute.strength_cached()
             embed.add_field(name="Данные", value="Общая PostgreSQL-база · " +
                             ("связь потеряна, запись остановлена" if backend.failed else "этот экземпляр владеет записью")
-                            + (" · через VPN бота" if getattr(backend, "via_tunnel", False) else " · напрямую"),
+                            + (" · через VPN бота" if getattr(backend, "via_tunnel", False) else " · напрямую")
+                            + f"\nЭтот экземпляр: {why}"
+                            + ("" if strong or not config.GEMINI_API_KEY else
+                               " — экземпляр с работающим Gemini заберёт базу, когда этот простоит без дела"),
                             inline=False)
         elif offline:
             embed.add_field(name="Данные", value=(
@@ -383,6 +389,9 @@ class Ops(commands.Cog):
             if budget:
                 embed.add_field(name="Лимит сильных моделей (сброс в 00:00 по Тихоокеанскому)",
                                 value="\n".join(budget)[:1024], inline=False)
+        chat = self.bot.get_cog("Chat")
+        if chat is not None and guild_id is not None:
+            embed.add_field(name="Что заходит", value=feedback.summary(chat.store, guild_id)[:1024], inline=False)
 
         status = VPN_CLIENT.status()
         if not status["enabled"]:
@@ -396,6 +405,8 @@ class Ops(commands.Cog):
             ms = f", {status['latency_ms']:.0f} мс" if status["latency_ms"] is not None else ""
             vpn = f"{status['server']} ({status['country'] or '—'}{ms})"
         embed.add_field(name="VPN", value=vpn, inline=False)
+        routes = "\n".join(netroute.status_lines(self.bot, client))
+        embed.add_field(name="Маршруты", value=routes[:1024], inline=False)
 
         backup = last_backup(config.DATA_DIR)
         embed.add_field(
@@ -417,7 +428,7 @@ class Ops(commands.Cog):
         if not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("Команда только для администраторов сервера.", ephemeral=True)
             return
-        await interaction.response.send_message(embed=self.status_embed(), ephemeral=True)
+        await interaction.response.send_message(embed=self.status_embed(interaction.guild_id), ephemeral=True)
 
     # --- перенос данных между установками ---------------------------------------
 
