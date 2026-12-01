@@ -35,6 +35,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
+import feedback
 import persona
 from cogs.lobby import KIND_SCRIM, KIND_TITLES
 from lobby_state import RosterError
@@ -518,9 +519,12 @@ class Chat(commands.Cog):
             return
         try:
             # Настроение может продолжаться; приём меняется, чтобы шутки не шли под копирку.
-            mood = pick_mood(message.content, state.last_mood)
+            # Что заходило этой компании, выпадает чаще (feedback.py), но не всегда — иначе Олег залипнет.
+            guild_id = getattr(message.guild, "id", None)
+            mood = pick_mood(message.content, state.last_mood, bias=feedback.factors(self.store, guild_id, "mood"))
             state.last_mood = mood[0]
-            tactic = pick_tactic(message.content, state.last_tactic)
+            tactic = pick_tactic(message.content, state.last_tactic,
+                                 bias=feedback.factors(self.store, guild_id, "tactic"))
             state.last_tactic = tactic[0]
             prompt, openings = await self.build_prompt(
                 message, called=called, mood=mood, tactic=tactic, help_mode=help_mode,
@@ -588,6 +592,10 @@ class Chat(commands.Cog):
             elapsed = (sent_at - message.created_at).total_seconds() if isinstance(sent_at, datetime) else None
             log.info("Олег ответил (%s, %d токенов), генерация %.2f с%s", reply.model, reply.tokens,
                      generation_seconds, f", от сообщения до отправки {elapsed:.2f} с" if elapsed is not None else "")
+            # Настроение и приём попадают в запрос, только когда вместо SOCIAL_BEAT стоит MOOD_LINE.
+            styled = {"mood": mood[0], "tactic": tactic[0]} if persona.SOCIAL_BEAT not in prompt else {}
+            feedback.remember(self.store, guild_id, sent, kind="chat", text=text, channel_id=message.channel.id,
+                              topic=feedback.topic_of(message.content), **styled)
             await self.save_reply_history()
         except asyncio.TimeoutError:
             if called:
@@ -681,6 +689,9 @@ class Chat(commands.Cog):
         task_parts = [task]
         if openings:
             task_parts.append(persona.AVOID_OPENINGS.format(openings=", ".join(f"«{o}…»" for o in sorted(openings))))
+        taste = "" if help_mode else feedback.prompt_hint(self.store, getattr(message.guild, "id", None))
+        if taste:
+            task_parts.append(taste)
         task_parts.append(persona.REPLY_FORMAT)
         if called:
             task_parts.append(persona.ACTIONS)
@@ -1602,23 +1613,27 @@ def opening(text: str) -> str:
     return " ".join(words[:2])
 
 
-def pick_mood(text: str, last: str) -> tuple[str, str]:
-    """Подходящий оттенок характера с инерцией предыдущего настроения."""
-    return _pick(persona.MOODS, persona.MOOD_TRIGGERS, text, last)
+def pick_mood(text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
+    """Подходящий оттенок характера с инерцией предыдущего настроения.
+
+    bias — множители весов из отзывов компании (feedback.factors): что заходило, выпадает чаще.
+    """
+    return _pick(persona.MOODS, persona.MOOD_TRIGGERS, text, last, bias)
 
 
-def pick_tactic(text: str, last: str) -> tuple[str, str]:
+def pick_tactic(text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
     """Что Олег делает в реплике (провокатор, подначка…) — по тем же правилам, что и настроение."""
-    return _pick(persona.TACTICS, persona.TACTIC_TRIGGERS, text, last)
+    return _pick(persona.TACTICS, persona.TACTIC_TRIGGERS, text, last, bias)
 
 
-def _pick(choices, triggers, text: str, last: str) -> tuple[str, str]:
+def _pick(choices, triggers, text: str, last: str, bias: dict[str, float] | None = None) -> tuple[str, str]:
     options, weights = [], []
     for mood in choices:
         name = mood[0]
         if name == last and choices is persona.TACTICS:
             continue
         weight = persona.TACTIC_WEIGHTS.get(name, 1.0) if choices is persona.TACTICS else 1.0
+        weight *= (bias or {}).get(name, 1.0)
         if name == last and choices is persona.MOODS:
             weight *= 2.5
         trigger = triggers.get(name)
