@@ -27,6 +27,14 @@ def _env_int(name: str, default: int = 0) -> int:
         return default
 
 
+def _env_float(name: str, default: float = 0.0) -> float:
+    raw = os.getenv(name, "").strip().replace(",", ".")
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
 # Токен берётся только из окружения — в коде и в репозитории его быть не должно.
 TOKEN: str = os.getenv("DISCORD_TOKEN", "").strip()
 
@@ -115,6 +123,23 @@ GEMINI_MODELS: list[str] = [
 # и не переспрашивают при перегрузке. Считаются все Gemini с этими словами в названии, кроме «-lite».
 GEMINI_SCARCE: list[str] = [
     part.strip().lower() for part in os.getenv("GEMINI_SCARCE", "flash").split(",") if part.strip()
+]
+# Бесплатные суточные лимиты Gemini (запросов на модель; сброс в полночь по тихоокеанскому времени).
+GEMINI_FLASH_DAILY: int = max(1, _env_int("GEMINI_FLASH_DAILY", 20))
+GEMINI_LITE_DAILY: int = max(1, _env_int("GEMINI_LITE_DAILY", 500))
+# Бюджет моделей с суточным лимитом: такую долю лимита держим для прямых вопросов к Олегу (обращения без вопроса
+# и заказанные мемы её не трогают), а такую — для обращений (не тратят реплики, которые Олег вставил сам).
+# Резерв тает к сбросу лимита: утром держим полный, к полуночи по Тихоокеанскому — ноль.
+LLM_DIRECT_RESERVE: float = min(1.0, max(0.0, _env_float("LLM_DIRECT_RESERVE", 0.5)))
+LLM_REQUEST_RESERVE: float = min(1.0, max(LLM_DIRECT_RESERVE, _env_float("LLM_REQUEST_RESERVE", 0.8)))
+# Модели от сильной к слабой (точные названия; по прогону tools/eval_models.py). На прямой вопрос сначала
+# спрашиваем сильные, а забракованный ответ переспрашиваем у более сильной. Неназванные — слабее всех.
+LLM_STRONG_MODELS: list[str] = [
+    model.strip() for model in os.getenv(
+        "LLM_STRONG_MODELS",
+        "gemini-3.6-flash,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,openai/gpt-oss-120b,"
+        "gemini-3.5-flash-lite",
+    ).split(",") if model.strip()
 ]
 
 # VPN для нейросетей, закрытых из России (см. vpn.py): подписка и/или ключи vless://, trojan://, vmess://.

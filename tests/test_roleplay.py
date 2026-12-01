@@ -51,6 +51,7 @@ def test_role_expires_by_itself():
 def _chat():
     cog = chat.Chat.__new__(chat.Chat)
     cog.bot = NS(user=NS(id=100))
+    cog.channels = {}
     cog.say = AsyncMock()
     return cog
 

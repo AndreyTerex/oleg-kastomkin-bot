@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -85,6 +86,7 @@ CONNECT_TIMEOUT = 8.0
 # (Flash Lite, Groq) переспрашиваем с нарастающей паузой (LLM_OVERLOAD_RETRIES раз), «редкую» — нет.
 OVERLOAD_RETRY_DELAYS = (2.0, 4.0, 8.0)
 _OVERLOADED = "перегружен"
+_REJECTED = "ответ забракован"
 _REGION_BLOCKED = "недоступен в регионе"
 _ROUTE_FAILED = "маршрут недоступен"
 _REGION_RE = re.compile(
@@ -393,6 +395,51 @@ def _pacific():
         return timezone(timedelta(hours=-8))
 
 
+# Кому нужнее сильная модель с крошечным суточным лимитом (меньше — важнее).
+DIRECT = 0   # прямой вопрос к Олегу, /oleg-roast
+REQUEST = 1  # обращение без вопроса, заказанный мем, итоги и приглашения по заданию кода
+AMBIENT = 2  # Олег встрял сам, разбор «запомни», комментарии к патчноуту и скриншотам
+PRIORITY_TITLES = {DIRECT: "прямой вопрос", REQUEST: "обращение", AMBIENT: "сама встряла"}
+
+
+def daily_limit(provider: Provider) -> int | None:
+    """Известный бесплатный суточный лимит модели (запросов) или None, если лимит большой или неизвестен."""
+    if provider.name != "gemini":
+        return None
+    if "lite" in provider.model:
+        return config.GEMINI_LITE_DAILY
+    return config.GEMINI_FLASH_DAILY if provider.scarce else None
+
+
+def strength(provider: Provider) -> int:
+    """Насколько модель умна по LLM_STRONG_MODELS: чем больше, тем сильнее; неназванные — 0."""
+    ranking = config.LLM_STRONG_MODELS
+    for index, model in enumerate(ranking):
+        if provider.model == model or provider.label == model:
+            return len(ranking) - index
+    return 0
+
+
+def day_left(now: float | None = None) -> float:
+    """Какая доля суток Google осталась до сброса лимитов (1.0 — только что сбросились)."""
+    return min(seconds_until_google_reset(now) / 86400.0, 1.0)
+
+
+def reserve(limit: int, priority: int, now: float | None = None) -> int:
+    """Сколько запросов модели не трогать репликам с этим приоритетом — их держим для более важных."""
+    share = {DIRECT: 0.0, REQUEST: config.LLM_DIRECT_RESERVE}.get(priority, config.LLM_REQUEST_RESERVE)
+    return math.ceil(limit * share * day_left(now))
+
+
+@dataclass(frozen=True)
+class LastReply:
+    model: str
+    at: float
+    priority: int
+    # Сколько ответов забраковали, прежде чем этот прошёл проверку.
+    rejected: int = 0
+
+
 class LLMClient:
     def __init__(self, providers: list[Provider], usage_store=None) -> None:
         self.providers = providers
@@ -408,6 +455,8 @@ class LLMClient:
         self._stalls: dict[str, int] = {}
         # Сколько запросов к каждой модели за сегодня — для /oleg-status (JsonStore, переживает перезапуски).
         self.usage_store = usage_store
+        # Какая модель ответила последней — для /oleg-status.
+        self.last_reply: LastReply | None = None
 
     async def count_request(self, label: str) -> None:
         if self.usage_store is None:
@@ -428,6 +477,40 @@ class LLMClient:
         if self.usage_store is None or self.usage_store.data.get("day") != usage_day():
             return 0
         return self.usage_store.data.get("counts", {}).get(label, 0)
+
+    def note_rejection(self, label: str) -> None:
+        """Ответ модели забраковали — для /oleg-status (сохраняется вместе со следующим запросом)."""
+        if self.usage_store is None:
+            return
+        data = self.usage_store.data
+        if data.get("day") != usage_day():
+            data.clear()
+            data["day"] = usage_day()
+        rejected = data.setdefault("rejected", {})
+        rejected[label] = rejected.get(label, 0) + 1
+
+    def rejections_today(self, label: str) -> int:
+        if self.usage_store is None or self.usage_store.data.get("day") != usage_day():
+            return 0
+        return self.usage_store.data.get("rejected", {}).get(label, 0)
+
+    def budget_left(self, provider: Provider) -> int | None:
+        """Сколько запросов модели осталось сегодня по нашему счёту (None — лимит неизвестен)."""
+        limit = daily_limit(provider)
+        return None if limit is None else max(limit - self.requests_today(provider.label), 0)
+
+    def budget_allows(self, provider: Provider, priority: int) -> bool:
+        """Можно ли потратить на реплику с этим приоритетом запрос модели с маленьким суточным лимитом.
+
+        Прямому вопросу можно всё (лимит проверит сам Google: наш счёт приблизителен). Остальные не трогают
+        резерв более важных, а он тает к сбросу — к ночи по Тихоокеанскому остаток можно тратить на всё.
+        «Редкие» модели (20 запросов в день) на реплики, которые Олег вставил сам, не тратим вовсе."""
+        if priority >= AMBIENT and provider.scarce:
+            return False
+        limit = daily_limit(provider)
+        if limit is None or priority <= DIRECT:
+            return True
+        return limit - self.requests_today(provider.label) > reserve(limit, priority)
 
     def provider_states(self) -> list[tuple[Provider, str]]:
         """Для /oleg-status: модель и её состояние словами."""
@@ -470,12 +553,18 @@ class LLMClient:
     async def complete(
         self, system: str, user: str | list, *, temperature: float = 1.0,
         validate: Callable[[str], bool] | None = None, economy: bool = False,
-        only: set[str] | None = None,
+        only: set[str] | None = None, priority: int | None = None,
     ) -> Reply:
-        """Общий срок включает VPN, переключение моделей и повторные попытки."""
+        """Общий срок включает VPN, переключение моделей, повторы и переспрос после брака.
+
+        priority — DIRECT, REQUEST или AMBIENT (см. budget_allows); по умолчанию REQUEST, при economy=True — AMBIENT.
+        """
+        if priority is None:
+            priority = AMBIENT if economy else REQUEST
         try:
             return await asyncio.wait_for(
-                self._complete(system, user, temperature=temperature, validate=validate, economy=economy, only=only),
+                self._complete(system, user, temperature=temperature, validate=validate, only=only,
+                               priority=priority),
                 timeout=config.LLM_REPLY_TIMEOUT,
             )
         except asyncio.TimeoutError as error:
@@ -488,32 +577,43 @@ class LLMClient:
         *,
         temperature: float = 1.0,
         validate: Callable[[str], bool] | None = None,
-        economy: bool = False,
         only: set[str] | None = None,
+        priority: int = REQUEST,
     ) -> Reply:
-        """Первый годный ответ по цепочке. `validate` бракует ответ — тогда спрашиваем следующую модель.
+        """Первый годный ответ по цепочке. `validate` бракует ответ — тогда переспрашиваем более сильную модель.
 
-        economy=True — необязательная реплика (Олег сам встрял, разбор «запомни»): модели с крошечным суточным
-        лимитом пропускаем, чтобы они остались для прямых обращений и прожарок.
+        Модели с маленьким суточным лимитом тратятся по бюджету приоритета (budget_allows): реплики, которые
+        Олег вставил сам, их не трогают, обращения — не трогают резерв прямых вопросов. На прямой вопрос
+        сначала спрашиваем сильные модели (LLM_STRONG_MODELS). После брака ответа бюджет на ступень щедрее.
         user — текст или список частей OpenAI-формата (текст и картинки); only — только эти провайдеры (по имени).
         """
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
 
+        economy = priority >= AMBIENT
         errors: list[str] = []
         failed_routes = set()
         waiting_for_route = []
-        pending = [
-            _Attempt(provider) for provider in self.providers
-            if not (economy and provider.scarce) and (only is None or provider.name in only)
-        ]
+        candidates = [provider for provider in self.providers if only is None or provider.name in only]
+        pending = [_Attempt(provider) for provider in candidates if self.budget_allows(provider, priority)]
+        # Отложенные бюджетом модели — запас для переспроса, если ответ забракуют.
+        held = [provider for provider in candidates if not self.budget_allows(provider, priority)]
+        if priority <= DIRECT:
+            pending.sort(key=lambda item: -strength(item.provider))
+        rejected = 0
+        stronger_than: int | None = None
         loop = asyncio.get_running_loop()
         tried_backends: set[str] = set()
         prefer_new_backend = False
         while pending:
-            if prefer_new_backend:
-                # При перегрузке или таймауте сначала новый провайдер, затем его соседи, затем повторы.
-                pending.sort(key=lambda item: (item.provider.name in tried_backends, item.ready_at))
+            if prefer_new_backend or stronger_than is not None:
+                # После брака — сначала модели сильнее забракованной. При перегрузке или таймауте сначала
+                # новый провайдер, затем его соседи, затем повторы.
+                pending.sort(key=lambda item: (
+                    stronger_than is not None and strength(item.provider) <= stronger_than,
+                    prefer_new_backend and item.provider.name in tried_backends,
+                    item.ready_at if prefer_new_backend else 0.0,
+                ))
             attempt = pending.pop(0)
             provider = attempt.provider
             blocked = self._blocked_until.get(provider.label, 0)
@@ -557,7 +657,18 @@ class LLMClient:
                 if attempt.overload_until and self._blocked_until.get(provider.label) == attempt.overload_until:
                     self._blocked_until.pop(provider.label)
                     self._blocked_daily.pop(provider.label, None)
+                self.last_reply = LastReply(result.model, time.time(), priority, rejected)
                 return result
+            if result == _REJECTED:
+                rejected += 1
+                self.note_rejection(provider.label)
+                errors.append(f"{provider.label}: {_REJECTED}")
+                stronger_than = strength(provider)
+                if held and priority < AMBIENT:
+                    # Бракованный ответ на обращение — повод потратить резерв на ступень важнее.
+                    pending.extend(_Attempt(p) for p in held if self.budget_allows(p, priority - 1))
+                    held = []
+                continue
             if result != _OVERLOADED:
                 errors.append(result)
                 continue
@@ -590,6 +701,7 @@ class LLMClient:
                 if proxy := proxy_for(provider):
                     result = await self._try_route(provider, proxy, system, user, temperature, validate, errors, failed_routes)
                     if isinstance(result, Reply):
+                        self.last_reply = LastReply(result.model, time.time(), priority, rejected)
                         return result
         last_error = errors[-1] if errors else "нет доступных моделей"
         now = time.time()
@@ -803,9 +915,8 @@ class LLMClient:
             log.warning("%s вернул пустой ответ", provider.label)
             return error_text
         if validate is not None and not validate(text):
-            error_text = f"{provider.label}: ответ забракован"
             log.warning("%s: ответ забракован проверкой", provider.label)
-            return error_text
+            return _REJECTED
         usage = payload.get("usage")
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         return Reply(text, provider.label, tokens if isinstance(tokens, int) else 0)

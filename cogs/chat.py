@@ -40,10 +40,11 @@ from cogs.lobby import KIND_SCRIM, KIND_TITLES
 from lobby_state import RosterError
 import llm_actions
 import lobby_requests
+import reply_quality
 import role_requests
 import roleplay
 import sweat
-from llm import LLMClient, LLMUnavailable, build_providers
+from llm import AMBIENT, DIRECT, REQUEST, LLMClient, LLMUnavailable, build_providers
 from memory import Memory
 from shared_state import SharedStateError
 from storage import JsonStore, async_transaction
@@ -198,6 +199,8 @@ class ChannelState:
     recent_calls: deque = field(default_factory=lambda: deque(maxlen=50))
     waiting_for_question: dict[int, asyncio.Event] = field(default_factory=dict)
     answers: deque = field(default_factory=lambda: deque(maxlen=BURST_LIMIT))
+    # Переписка до текущего вопроса (строки «ник: текст») — для проверки ответа (reply_quality).
+    history_lines: list[str] = field(default_factory=list)
 
 
 class Chat(commands.Cog):
@@ -528,12 +531,22 @@ class Chat(commands.Cog):
             allow_skip = not called
             limits = {"soft_limit": HELP_SOFT_LIMIT, "hard_limit": HELP_LIMIT} if help_mode else {}
             recent = self.recent_replies
+            context = reply_quality.ReplyContext(
+                question=message.content or "", author=message.author.display_name,
+                history=state.history_lines, called=called, help_mode=help_mode,
+            )
+
+            def sensible(variant: str) -> bool:
+                reason = reply_quality.problem(variant, context)
+                if reason:
+                    log.info("Брак ответа в #%s (%s): %s", message.channel, reason, one_line(variant)[:120])
+                return reason is None
 
             def choose(text: str) -> str | None:
                 # Обрезанный JSON мог содержать действие. Из него нельзя отправлять реплику об успехе.
                 if called and "{" in text and parse_json(text) is None:
                     return None
-                variant = pick_variant(text, allow_skip=allow_skip, avoid_openings=openings)
+                variant = pick_variant(text, allow_skip=allow_skip, avoid_openings=openings, accept=sensible)
                 if variant and reply_digest(clean_reply(variant, **limits)) in recent:
                     return None
                 return variant
@@ -543,7 +556,8 @@ class Chat(commands.Cog):
                 reply = await self.client.complete(
                     persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
                     validate=lambda text: choose(text) is not None or (called and llm_actions.parse(parse_json(text)) is not None),
-                    economy=not called,
+                    # Сильные модели с маленьким суточным лимитом — прежде всего для настоящих вопросов.
+                    priority=DIRECT if help_mode else REQUEST if called else AMBIENT,
                 )
                 generation_seconds = time.monotonic() - generation_started
             # Модель поняла просьбу, которую пропустил код: выполняет бот, со своими проверками прав.
@@ -621,6 +635,9 @@ class Chat(commands.Cog):
         """Запрос к модели по секциям и начала последних реплик Олега, которые не стоит повторять."""
         history = await self.fetch_history(message)
         lines, speakers = await self.collect_history(message, history)
+        # Сам вопрос — последняя строка переписки; для проверки ответа нужна переписка до него.
+        asked = bool(lines) and lines[-1].endswith(f": {describe(message)}")
+        self.state(message.channel.id).history_lines = lines[:-1] if asked else list(lines)
         facts = [f"Сейчас {now_msk()}."]
         question = "\n".join(question_lines(message, self.bot.user, self.opted_out)) if called else ""
         subject = question if called else message.content
@@ -679,6 +696,9 @@ class Chat(commands.Cog):
         else:
             task = persona.TASK_CHIME_IN
         task_parts = [task]
+        if called and message.reference is None and is_bare_call(message.content):
+            # «Олег Олкг Олег» — просто зов, а не вопрос про слово «Олкг».
+            task_parts.append(persona.BARE_CALL)
         if openings:
             task_parts.append(persona.AVOID_OPENINGS.format(openings=", ".join(f"«{o}…»" for o in sorted(openings))))
         task_parts.append(persona.REPLY_FORMAT)
@@ -1323,6 +1343,7 @@ class Chat(commands.Cog):
             reply = await self.client.complete(
                 persona.PERSONA, prompt, temperature=REPLY_TEMPERATURE,
                 validate=lambda text: self.fresh_line(text, limit=ROAST_LIMIT, target=target) is not None,
+                priority=DIRECT,
             )
         except LLMUnavailable:
             await interaction.followup.send(random.choice(persona.SLEEPY_LINES))
@@ -1487,13 +1508,19 @@ def now_msk() -> str:
     return f"{WEEKDAYS[now.weekday()]}, {now:%H:%M} по Москве"
 
 
-def pick_variant(text: str, *, allow_skip: bool = False, avoid_openings: set[str] | frozenset[str] = frozenset()) -> str | None:
+def pick_variant(text: str, *, allow_skip: bool = False, avoid_openings: set[str] | frozenset[str] = frozenset(),
+                 accept=None) -> str | None:
     """Лучший из трёх вариантов, которые придумала модель.
 
     Если модель ответила просто текстом — берём его. Сломанный JSON — None: пусть ответит следующая модель.
     Пустая строка — модель решила промолчать (можно только когда Олега не звали).
     Вариант, который начинается как одна из последних реплик Олега, уступает место свежему.
+    accept — дополнительная проверка варианта (reply_quality): не прошедший её считается браком.
     """
+    def usable(candidate: str) -> str | None:
+        reply = usable_reply(candidate)
+        return reply if reply and (accept is None or accept(reply)) else None
+
     data = parse_json(text)
     if data is not None and allow_skip and data.get("skip") is True:
         return ""
@@ -1501,22 +1528,22 @@ def pick_variant(text: str, *, allow_skip: bool = False, avoid_openings: set[str
         reply = data["reply"]
         if not isinstance(reply, str):
             return None
-        return usable_reply(reply)
+        return usable(reply)
     if data is not None and isinstance(data.get("variants"), list):
         variants = [v for v in data["variants"] if isinstance(v, str)]
         best = data.get("best", 0)
         index = best if isinstance(best, int) and 0 <= best < len(variants) else 0
         ordered = ([variants[index]] if variants else []) + [v for i, v in enumerate(variants) if i != index]
         # Лучший вариант с иероглифами или пересказом переписки заменяем первым чистым из оставшихся.
-        clean = [candidate for v in ordered if (candidate := usable_reply(v))]
+        clean = [candidate for v in ordered if (candidate := usable(v))]
         fresh = [candidate for candidate in clean if opening(candidate) not in avoid_openings]
         return (fresh or clean or [None])[0]
     if "{" in text:
         # Обрезанный или кривой JSON: достаём уже дописанные варианты, чтобы не терять ответ целиком.
-        salvaged = [candidate for v in salvage_variants(text) if (candidate := usable_reply(v))]
+        salvaged = [candidate for v in salvage_variants(text) if (candidate := usable(v))]
         fresh = [v for v in salvaged if opening(v) not in avoid_openings]
         return (fresh or salvaged or [None])[0]
-    return usable_reply(text)
+    return usable(text)
 
 
 # Строка переписки в формате <chat>: «Ник: текст», «Ник ↪ Кому: текст». Время «19:30» не подходит — после
@@ -1569,8 +1596,9 @@ def fun_line(recent: list[str] | None = None) -> str:
 
 
 def is_bare_call(text: str) -> bool:
-    """Просто «Олег» / «олежа, ...» без вопроса: суть, скорее всего, будет следующим сообщением."""
-    rest = re.sub(r"<@!?\d+>", " ", NAME.sub(" ", text or ""))
+    """Просто «Олег» / «олежа, ...» без вопроса: суть, скорее всего, будет следующим сообщением.
+    Опечатки в имени («Олег Олкг Олег») и повторы имени — тоже просто зов."""
+    rest = re.sub(r"<@!?\d+>", " ", reply_quality.strip_call(text or ""))
     rest = re.sub(r"[\W_]+", "", rest)
     return len(rest) <= BARE_CALL_MAX and "?" not in (text or "")
 
