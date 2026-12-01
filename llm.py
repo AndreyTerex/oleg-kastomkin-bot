@@ -17,6 +17,7 @@ from typing import Callable
 import aiohttp
 
 import config
+import health
 import netroute
 from vpn import VPN_CLIENT
 
@@ -476,12 +477,18 @@ class LLMClient:
     ) -> Reply:
         """Общий срок включает VPN, переключение моделей и повторные попытки."""
         try:
-            return await asyncio.wait_for(
+            reply = await asyncio.wait_for(
                 self._complete(system, user, temperature=temperature, validate=validate, economy=economy, only=only),
                 timeout=config.LLM_REPLY_TIMEOUT,
             )
         except asyncio.TimeoutError as error:
+            health.llm_failure("истекло время ожидания ответа")
             raise LLMUnavailable("истекло время ожидания ответа") from error
+        except LLMUnavailable as error:
+            health.llm_failure(str(error))
+            raise
+        health.llm_reply(reply.model)
+        return reply
 
     async def _complete(
         self,

@@ -8,6 +8,7 @@ from typing import Iterable, Sequence
 import discord
 
 import config
+import health
 
 BLUE = discord.Color(0x3B82F6)
 RED = discord.Color(0xEF4444)
@@ -44,6 +45,7 @@ async def respond(
         if not interaction_expired(error):
             raise
         # Discord не дождался ответа (у него 3 секунды) или ответ уже ушёл — повторять нечего.
+        health.interaction_expired("response")
         logging.getLogger("scrimbot").warning("Ответ на взаимодействие не доставлен: %s", error.text or error)
 
 
