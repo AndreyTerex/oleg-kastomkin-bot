@@ -19,6 +19,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
+import feedback
 import lobby_requests
 import meme_mix
 import memes
@@ -171,10 +172,17 @@ class Memes(commands.Cog):
                 return
             file = discord.File(io.BytesIO(image), filename="oleg-meme.png")
             if message is not None and explicit:
-                await message.reply(file=file, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                sent = await message.reply(file=file, mention_author=False,
+                                           allowed_mentions=discord.AllowedMentions.none())
             else:
-                await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
+                sent = await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
             self.last_sent[channel.id] = time.monotonic()
+            # Реакции на мем копятся в отзывах (feedback.py): какие форматы и темы заходят этой компании.
+            caption = " / ".join(part for part in (getattr(plan, "hook", ""), plan.top, plan.bottom) if part)
+            if chat is not None and feedback.remember(getattr(chat, "store", None), channel.guild.id, sent, kind="meme",
+                                                      text=caption, channel_id=channel.id, format=plan.format,
+                                                      topic=feedback.topic_of(caption)):
+                await chat.save_reply_history()
             log.info("Мем в #%s: %s, «%s»", channel, plan.format, plan.top)
         except (LLMUnavailable, TimeoutError):
             if explicit:
@@ -224,6 +232,10 @@ class Memes(commands.Cog):
         fact, fmt = meme_mix.choose(facts, history, hero_id=forced_hero, kind=kind)
         used = [h.get("top", "") for h in history if h.get("hero") == fact.hero_id and h.get("top")][-3:]
         prompt = _prompt(fact, fmt, facts, lines, people, order, used)
+        # Что заходит этой компании (реакции на прошлые мемы) — подсказка модели, не приказ.
+        taste = feedback.meme_hint(getattr(chat, "store", None), guild.id, memes.FORMATS)
+        if taste:
+            prompt = f"<taste>{taste}</taste>\n\n{prompt}"
         # Заказанный мем («Олег, кинь мем») может взять и сильные модели с маленьким суточным лимитом.
         reply = await chat.client.complete(
             memes.SYSTEM, prompt, temperature=1.0, economy=not explicit,
