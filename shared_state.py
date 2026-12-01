@@ -132,7 +132,7 @@ def digest(data: dict) -> str:
 
 class SharedState:
     def __init__(self, dsn: str, namespace: str, directory: str | Path, names, on_failure=None,
-                 tunnel_port: int | None = None, instance_id: str | None = None):
+                 tunnel_port: int | None = None, instance_id: str | None = None, app_suffix: str | None = ""):
         if not namespace or len(namespace) > 100:
             raise ValueError("SHARED_STATE_KEY must contain 1–100 characters")
         self.namespace = namespace
@@ -149,6 +149,11 @@ class SharedState:
         # и проверки сертификата (libpq: host + hostaddr). Туннель не отвечает — подключаемся напрямую.
         self._tunnel_port = tunnel_port
         self.via_tunnel = False
+        # Системный DNS не ответил — подключились по адресу от запасного резолвера (netroute), для /oleg-status.
+        self.hostaddr_used = False
+        # Метка силы в application_name (netroute.STRONG_MARK): по ней резервный экземпляр видит, у кого Gemini.
+        # None — вычислять заново при каждом подключении.
+        self.app_suffix = app_suffix
         # Зеркало в data/*.json: включает бот после сверки при запуске (reconcile_offline).
         self.mirror = False
         self._mirror_digests: dict[str, str] = {}
@@ -179,28 +184,53 @@ class SharedState:
         """Новое соединение. Несколько попыток: VPN бота при смене сервера перезапускает Xray, и туннель
         к базе на пару секунд закрыт — это не повод останавливать бота. Туннель не отвечает (VPN не
         подключился) — следующая попытка идёт напрямую, обычным интернетом."""
+        from netroute import DATABASE, DIRECT, VPN
         routes = self._routes()
         for attempt, route in enumerate(routes):
             self._check_stopped()
+            direct = "hostaddr" not in route
+            params = dict(route)
+            if direct and (hostaddr := self._fallback_hostaddr()):
+                params["hostaddr"] = hostaddr  # имя остаётся в host: по нему проверяется сертификат
             try:
-                connection = self._connect_once(route)
+                connection = self._connect_once(params)
             except psycopg.OperationalError:
+                if self._tunnel_port:
+                    DATABASE.failed(DIRECT if direct else VPN)
                 if attempt == len(routes) - 1:
                     raise
                 time.sleep(CONNECT_RETRY_DELAY)
                 continue
-            direct = "hostaddr" not in route
             if self._tunnel_port and direct and (self.via_tunnel or attempt):
                 log.warning("Общая база: туннель VPN бота не отвечает — подключился напрямую")
+            if self._tunnel_port and not direct and DATABASE.current == DIRECT:
+                log.info("Общая база: туннель VPN бота снова работает")
             self.via_tunnel = not direct
+            self.hostaddr_used = "hostaddr" in params and direct
+            DATABASE.ok(DIRECT if direct else VPN)
             return connection
+
+    def _fallback_hostaddr(self) -> str | None:
+        """Адрес базы от запасного DNS, если системный не отвечает (после смены сети в Docker), иначе None."""
+        from netroute import libpq_hostaddr
+        try:
+            host = str(psycopg.conninfo.conninfo_to_dict(self._dsn).get("host") or "")
+        except psycopg.Error:
+            return None
+        if "," in host:
+            return None
+        return libpq_hostaddr(host)
 
     def _routes(self) -> list[dict]:
         """Параметры каждой попытки: туннель, напрямую, снова туннель. Без туннеля — все напрямую."""
         tunnel = self._tunnel_params()
         if not tunnel:
             return [{}] * CONNECT_ATTEMPTS
-        return ([tunnel, self._fallback_params()] * CONNECT_ATTEMPTS)[:CONNECT_ATTEMPTS]
+        from netroute import DATABASE, DIRECT
+        pair = [tunnel, self._fallback_params()]
+        if DATABASE.current == DIRECT:
+            pair.reverse()  # туннель недавно не отвечал, а напрямую работало — с него и начинаем
+        return (pair * CONNECT_ATTEMPTS)[:CONNECT_ATTEMPTS]
 
     def _fallback_params(self) -> dict:
         """Напрямую вместо туннеля — с той же проверкой сертификата (verify-full), что и в туннеле.
@@ -233,12 +263,20 @@ class SharedState:
                      f" -c idle_session_timeout={IDLE_SESSION_TIMEOUT_MS}"
                      f" -c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_TIMEOUT_MS}"),
             keepalives_idle=10, keepalives_interval=2, keepalives_count=3, tcp_user_timeout=15000,
-            application_name=f"oleg:{self.instance_id}",
+            application_name=f"oleg:{self.instance_id}{self._label_suffix()}"[:63],
         )
         if self._stop.is_set():
             connection.close()
             self._check_stopped()
         return connection
+
+    def _label_suffix(self) -> str:
+        """Метка силы: задана явно или (None) — по текущему состоянию Gemini на каждом подключении."""
+        suffix = getattr(self, "app_suffix", "")
+        if suffix is None:
+            from netroute import application_suffix
+            return application_suffix()
+        return suffix
 
     def _check_stopped(self):
         if self._stop.is_set():
@@ -353,8 +391,8 @@ class SharedState:
         stale = [row[0] for row in self.connection.execute("""SELECT a.pid
             FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
             WHERE l.locktype = 'advisory' AND l.granted AND l.classid = %s AND l.objid = %s AND l.objsubid = 1
-              AND a.application_name = %s AND a.pid <> pg_backend_pid()""",
-            (classid, objid, f"oleg:{self.instance_id}")).fetchall()]
+              AND (a.application_name = %s OR a.application_name LIKE %s) AND a.pid <> pg_backend_pid()""",
+            (classid, objid, f"oleg:{self.instance_id}", f"oleg:{self.instance_id} %")).fetchall()]
         if not stale:
             return False  # замок у другого экземпляра — его не трогаем
         log.warning("Общая база: закрываю своё оборванное подключение, которое ещё держит замок")
@@ -423,6 +461,53 @@ class SharedState:
         if name is None:
             return "сессия другого пользователя базы"
         return f"{name}, подключён {age} с назад, состояние {state}, без активности {idle} с"
+
+    def holder(self) -> dict | None:
+        """Кто держит замок: имя подключения (с меткой силы), состояние и сколько секунд без активности."""
+        classid, objid = self._lock_key_parts()
+        with self._access() as conn:
+            row = conn.execute("""SELECT a.application_name, a.state,
+                    EXTRACT(EPOCH FROM now() - a.state_change)::int
+                FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+                WHERE l.locktype = 'advisory' AND l.granted AND l.classid = %s AND l.objid = %s AND l.objsubid = 1""",
+                (classid, objid)).fetchone()
+        if row is None:
+            return None
+        name, state, idle = row
+        return {"name": name, "state": state, "idle": idle}
+
+    def take_over_idle(self, weak_names_like: str, strong_mark: str, min_idle: int) -> bool:
+        """Сильный экземпляр забирает базу у слабого, который простаивает дольше min_idle секунд: закрывает его
+        сессию (так же сервер закрывает её сам после IDLE_SESSION_TIMEOUT_MS простоя) и берёт замок.
+        Слабый при следующем событии увидит чужой замок и уйдёт в резерв (_reconnect → _abort). Сессию в
+        работе (не idle) или с меткой силы не трогаем. True — замок наш."""
+        classid, objid = self._lock_key_parts()
+        with self._access() as conn:
+            if self.owned:
+                return True
+            terminated = conn.execute("""SELECT pg_terminate_backend(a.pid, %s)
+                FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                WHERE l.locktype = 'advisory' AND l.granted AND l.classid = %s AND l.objid = %s AND l.objsubid = 1
+                  AND a.application_name LIKE %s AND a.application_name NOT LIKE %s
+                  AND a.state = 'idle' AND now() - a.state_change > make_interval(secs => %s::float8)
+                  AND a.pid <> pg_backend_pid()""",
+                (STALE_TERMINATE_WAIT_MS, classid, objid, weak_names_like, f"%{strong_mark}", min_idle)).fetchall()
+            if not terminated:
+                return False
+            for _ in range(10):
+                self._check_stopped()
+                if conn.execute("SELECT pg_try_advisory_lock(%s)", (self.key,)).fetchone()[0]:
+                    self.owned = True
+                    return True
+                time.sleep(0.2)
+            return False
+
+    def ping(self):
+        """Лёгкий запрос после смены сети: оборванное соединение переподключится сейчас, а не на первом нажатии."""
+        with self._mutex:
+            if not self.owned or not self._ready:
+                return
+            self._read(lambda: self.connection.execute("SELECT 1").fetchone())
 
     def require_initialized(self):
         self.snapshot()

@@ -413,7 +413,7 @@ def test_crash_restart_backs_off_and_resets_after_long_uptime(monkeypatch):
         delay = bot_module.restart_delay(uptime=5)
         monkeypatch.setenv(bot_module.RESTART_DELAY_ENV, str(delay))
         delays.append(delay)
-    assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+    assert delays == [5, 10, 20, 40, 60, 60, 60, 60]  # не дольше минуты: сеть после смены VPN возвращается быстро
     assert bot_module.restart_delay(uptime=3600) == 5  # долго проработал — снова быстро
 
 

@@ -18,6 +18,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
+import netroute
 import portraits
 import quiz
 from champions import CHAMPIONS_URL, POOL, ChampionsUnavailable
@@ -112,7 +113,7 @@ class Quiz(commands.Cog):
 
     async def _json(self, url: str):
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+            self._session = netroute.session(timeout=aiohttp.ClientTimeout(total=10))
         async with self._session.get(url) as response:
             response.raise_for_status()
             return await response.json(content_type=None)

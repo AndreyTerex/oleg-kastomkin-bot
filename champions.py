@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 import aiohttp
 
+import netroute
+
 log = logging.getLogger("scrimbot.champions")
 
 VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
@@ -107,7 +109,7 @@ class ChampionPool:
             return self._champions
         try:
             await self._fetch()
-        except (aiohttp.ClientError, KeyError, ValueError, TimeoutError) as error:
+        except (aiohttp.ClientError, KeyError, ValueError, TimeoutError, OSError) as error:
             if self._champions:
                 # Устаревший список лучше, чем никакого.
                 log.warning("Data Dragon недоступен, используется прошлый список: %s", error)
@@ -120,14 +122,11 @@ class ChampionPool:
 
     async def _fetch(self) -> None:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+            self._session = netroute.session(timeout=aiohttp.ClientTimeout(total=10))
 
-        async with self._session.get(VERSIONS_URL) as response:
-            response.raise_for_status()
-            version = (await response.json())[0]
-        async with self._session.get(CHAMPIONS_URL.format(version=version)) as response:
-            response.raise_for_status()
-            payload = await response.json()
+        # Напрямую ↔ VPN бота ↔ VPN компьютера: рабочий маршрут запоминается (netroute.DDRAGON).
+        version = (await netroute.fetch(self._session, VERSIONS_URL, netroute.DDRAGON))[0]
+        payload = await netroute.fetch(self._session, CHAMPIONS_URL.format(version=version), netroute.DDRAGON)
 
         lanes_by_id: dict[str, set[str]] = {}
         for lane, ids in LANE_POOLS.items():

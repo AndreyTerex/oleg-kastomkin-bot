@@ -13,6 +13,8 @@ from typing import Sequence
 import aiohttp
 import discord
 
+import netroute
+
 from champions import POOL, Champion
 
 log = logging.getLogger("scrimbot.portraits")
@@ -45,12 +47,10 @@ async def _portrait(champion: Champion) -> bytes | None:
     if url in _cache:
         return _cache[url]
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+        _session = netroute.session(timeout=aiohttp.ClientTimeout(total=10))
     try:
-        async with _session.get(url) as response:
-            response.raise_for_status()
-            data = await response.read()
-    except (aiohttp.ClientError, TimeoutError):
+        data = await netroute.fetch(_session, url, netroute.DDRAGON, kind="bytes")
+    except (aiohttp.ClientError, TimeoutError, OSError):
         log.debug("Портрет %s не скачался", champion.id)
         return None
     _cache[url] = data
