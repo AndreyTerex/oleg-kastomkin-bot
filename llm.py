@@ -17,6 +17,8 @@ from typing import Callable
 import aiohttp
 
 import config
+import health
+import netroute
 from vpn import VPN_CLIENT
 
 log = logging.getLogger("scrimbot.llm")
@@ -320,10 +322,11 @@ def build_providers() -> list[Provider]:
 
 def proxy_for(provider: Provider) -> str | None:
     """Прокси запроса. Встроенный VPN не запущен (нет Xray вне Docker) или только что уронил соединение —
-    идём напрямую, а не ждём таймаутов через сломанный сервер."""
+    идём через VPN компьютера, если его включили (netroute.PC_WATCH), иначе напрямую, а не ждём таймаутов
+    через сломанный сервер."""
     if (provider.proxy and provider.proxy == config.VPN_PROXY_URL
             and (not VPN_CLIENT.healthy or VPN_CLIENT.current is None or not VPN_CLIENT.current.api_reachable)):
-        return None
+        return netroute.PC_WATCH.http_proxy
     return provider.proxy
 
 
@@ -474,12 +477,18 @@ class LLMClient:
     ) -> Reply:
         """Общий срок включает VPN, переключение моделей и повторные попытки."""
         try:
-            return await asyncio.wait_for(
+            reply = await asyncio.wait_for(
                 self._complete(system, user, temperature=temperature, validate=validate, economy=economy, only=only),
                 timeout=config.LLM_REPLY_TIMEOUT,
             )
         except asyncio.TimeoutError as error:
+            health.llm_failure("истекло время ожидания ответа")
             raise LLMUnavailable("истекло время ожидания ответа") from error
+        except LLMUnavailable as error:
+            health.llm_failure(str(error))
+            raise
+        health.llm_reply(reply.model)
+        return reply
 
     async def _complete(
         self,
@@ -498,7 +507,7 @@ class LLMClient:
         user — текст или список частей OpenAI-формата (текст и картинки); only — только эти провайдеры (по имени).
         """
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = netroute.session()  # с запасным DNS: после смены сети Docker DNS молчит
 
         errors: list[str] = []
         failed_routes = set()

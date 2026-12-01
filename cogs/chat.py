@@ -36,6 +36,7 @@ from discord.ext import commands
 
 import config
 import feedback
+import health
 import persona
 from cogs.lobby import KIND_SCRIM, KIND_TITLES
 from lobby_state import RosterError
@@ -599,8 +600,11 @@ class Chat(commands.Cog):
             await self.save_reply_history()
         except asyncio.TimeoutError:
             if called:
+                health.chat_failure()
                 await self.notice_outage(message)
         except LLMUnavailable as error:
+            if called:
+                health.chat_failure()
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
                 if called and not self.sleep_announced:
@@ -1353,9 +1357,11 @@ class Chat(commands.Cog):
     @app_commands.describe(minutes="Сколько минут молчать (5–240, по умолчанию 60)")
     @app_commands.guild_only()
     async def quiet(self, interaction: discord.Interaction, minutes: app_commands.Range[int, 5, 240] = 60) -> None:
+        # Сохранение идёт в общую базу (через VPN) — сначала подтверждаем команду, у Discord на это 3 с.
+        await interaction.response.defer(thinking=True)
         self.store.data.setdefault("quiet_until", {})[str(interaction.channel_id)] = time.time() + minutes * 60
         await self.store.save()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             random.choice(persona.QUIET_LINES).format(minutes=minutes),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1366,9 +1372,10 @@ class Chat(commands.Cog):
         if not self.is_quiet(interaction.channel_id):
             await respond(interaction, persona.NOT_MUTED)
             return
+        await interaction.response.defer(thinking=True)
         self.store.data.setdefault("quiet_until", {}).pop(str(interaction.channel_id), None)
         await self.store.save()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             random.choice(persona.UNQUIET_LINES), allowed_mentions=discord.AllowedMentions.none()
         )
 
@@ -1384,6 +1391,7 @@ class Chat(commands.Cog):
     @app_commands.default_permissions(manage_channels=True)
     @app_commands.guild_only()
     async def set_mode(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         channel_id = str(interaction.channel_id)
         self.store.data.setdefault("modes", {})[channel_id] = mode.value
         self.store.data.setdefault("quiet_until", {}).pop(channel_id, None)
@@ -1417,6 +1425,7 @@ class Chat(commands.Cog):
             if not interaction.user.guild_permissions.manage_guild:
                 await respond(interaction, "Общие факты о сервере стирают только те, у кого есть «Управлять сервером».")
                 return
+            await interaction.response.defer(ephemeral=True, thinking=True)
             count = await self.memory.forget(interaction.guild.id, None)
             await respond(interaction, f"Забыл общих фактов о сервере: {count}.")
             return
@@ -1424,12 +1433,14 @@ class Chat(commands.Cog):
         if member.id != interaction.user.id and not interaction.user.guild_permissions.manage_roles:
             await respond(interaction, persona.FORGET_FORBIDDEN)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         count = await self.memory.forget(interaction.guild.id, member.id)
         await respond(interaction, f"Забыл про {member.display_name} фактов: {count}.")
 
     @app_commands.command(name="oleg-ignore-me", description="Попросить Олега не подкалывать вас (или снова разрешить)")
     @app_commands.guild_only()
     async def ignore_me(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         optout: list[int] = self.store.data.setdefault("optout", [])
         if interaction.user.id in optout:
             optout.remove(interaction.user.id)
