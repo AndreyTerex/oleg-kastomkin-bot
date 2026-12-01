@@ -74,6 +74,10 @@ def test_off_topic_answer_to_another_message():
     assert "другое сообщение" in problem(off, ctx(question, history=history, help_mode=True))
     # Совет без единого общего слова с вопросом — не брак: у моделей свои слова.
     assert problem("Бери Элизу, она его душит на ранних уровнях", ctx(question, history=history, help_mode=True)) is None
+    # Согласиться с советом из чата — тоже ответ (из прогона tools/eval_models.py).
+    support = ctx("Олег, посоветуй саппорта для новичка", help_mode=True,
+                  history=["Мурка: хочу научиться саппортить", "Дениска: бери Сону и молись"])
+    assert problem("Бери Сону. Дениска не соврал, просто отнял у тебя месяц на «молись».", support) is None
 
 
 def test_retelling_the_chat():
@@ -148,3 +152,12 @@ def test_nothing_sensible_means_no_nonsense_in_chat(room):
     room.install(["А ещё Дениска думает, что он Цыган…", "Кабан, иди спать"])
     room.say("Олег, сделай мем про Дениску")
     assert all("Цыган" not in text and not text.startswith("Кабан") for text in room.sent)
+
+
+@pytest.mark.parametrize("reply", [
+    "уровень 6 у него приходит раньше, чем у тебя الجنود начнут что-то решать",  # из прогона: Nemotron
+    "не сажает वारды, стягивает джангла",
+    "Наутиlus даёт больше контроля",
+])
+def test_foreign_letters_and_broken_words(reply):
+    assert problem(reply, ctx("Олег, как играть?")) is not None

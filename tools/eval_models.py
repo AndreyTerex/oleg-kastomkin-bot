@@ -184,12 +184,18 @@ async def ask(client: llm.LLMClient, provider: llm.Provider, prompt: str) -> dic
     return {"error": str(result), "seconds": seconds}
 
 
+# Порядок провайдеров до этой версии — для симуляции «было».
+OLD_ORDER = "gemini,groq,cloudflare,openrouter,tokenharbor,zai,huggingface,agentrouter,puter".split(",")
+
+
 def simulate(cases: list[Case], providers: list[llm.Provider], results: dict, exhausted: set[str]) -> list[dict]:
     """Кто ответил бы и что, по уже собранным ответам: старая цепочка против новой."""
     rows = []
+    old = llm.order_providers(providers, OLD_ORDER)
+    new = llm.order_providers(providers, config.LLM_ORDER)
     for case in cases:
         _, priority = build_prompt(case)
-        available = [p for p in providers if p.label not in exhausted]
+        available = [p for p in old if p.label not in exhausted]
 
         def answer(label: str):
             entry = results.get(label, {}).get(case.key)
@@ -207,7 +213,7 @@ def simulate(cases: list[Case], providers: list[llm.Provider], results: dict, ex
                 before = (provider.label, *verdict)
                 break
         # Стало: прямые вопросы — сначала сильные; брак качества — переспрос у более сильной.
-        chain = [p for p in available if not (priority == llm.AMBIENT and p.scarce)]
+        chain = [p for p in new if p.label not in exhausted and not (priority == llm.AMBIENT and p.scarce)]
         if priority == llm.DIRECT:
             chain.sort(key=lambda p: -llm.strength(p))
         after, tried = None, []
@@ -227,6 +233,14 @@ def simulate(cases: list[Case], providers: list[llm.Provider], results: dict, ex
     return rows
 
 
+def summary(simulation: list[dict]) -> str:
+    bad_before = sum(1 for row in simulation if row["before"] and row["before"][2])
+    silent = sum(1 for row in simulation if row["after"] is None and row["before"])
+    changed = sum(1 for row in simulation if row["before"] and row["after"] and row["before"][0] != row["after"][0])
+    return (f"Бракованных ответов ушло бы в чат: было {bad_before} из {len(simulation)}, стало 0 "
+            f"(без ответа осталось бы {silent}); другая модель ответила бы на {changed}.")
+
+
 def report(cases, providers, results, simulation, path: Path) -> str:
     out = ["# Прогон моделей Олега", ""]
     out.append("| модель | ответов | брак | ошибок | средн. с |")
@@ -239,7 +253,7 @@ def report(cases, providers, results, simulation, path: Path) -> str:
         errors = sum(1 for e in entries.values() if "error" in e)
         seconds = sum(e["seconds"] for e in answered) / len(answered) if answered else 0
         out.append(f"| `{provider.label}` | {len(answered)} | {bad} | {errors} | {seconds:.1f} |")
-    out += ["", "## Симуляция цепочки (вечер: gemini-3.6-flash выбрала суточный лимит)", ""]
+    out += ["", "## Симуляция цепочки (вечер: gemini-3.6-flash выбрала суточный лимит)", "", summary(simulation), ""]
     for row in simulation:
         before, after = row["before"], row["after"]
         out.append(f"### {row['case']} ({row['kind']})")
@@ -301,6 +315,8 @@ async def main() -> None:
     store = folder / "results.json"
     results: dict = json.loads(store.read_text(encoding="utf-8")) if store.exists() else {}
 
+    # VPN держит процесс бота, а не этот скрипт: его прокси уже работает, проверять готовность нечего.
+    llm._vpn_unavailable = lambda provider: False
     client = llm.LLMClient(providers)
     client._session = aiohttp.ClientSession()
     try:
@@ -310,10 +326,16 @@ async def main() -> None:
                 if case.key in own and "raw" in own[case.key]:
                     continue
                 prompt, _ = build_prompt(case)
-                own[case.key] = await ask(client, provider, prompt)
+                for _attempt in range(4):
+                    own[case.key] = await ask(client, provider, prompt)
+                    wait = client._blocked_until.get(provider.label, 0) - time.time()
+                    # Поминутный лимит — подождать и повторить; суточный — модель на сегодня всё.
+                    if "лимит" not in str(own[case.key].get("error", "")) or not 0 < wait <= 90:
+                        break
+                    await asyncio.sleep(wait + 1)
                 status = own[case.key].get("error") or "ok"
                 print(f"{provider.label:45} {case.key:15} {own[case.key]['seconds']:6.1f} с  {status}", flush=True)
-                if own[case.key].get("error") in ("лимит",) or "лимит" in str(own[case.key].get("error", "")):
+                if "лимит" in str(own[case.key].get("error", "")):
                     break
                 await asyncio.sleep(2.5 if provider.name in ("gemini", "groq") else 0.5)
 
@@ -334,10 +356,8 @@ async def main() -> None:
     simulation = simulate(cases, providers, results, set(filter(None, args.exhausted.split(","))))
     (folder / "simulation.json").write_text(json.dumps(simulation, ensure_ascii=False, indent=1), encoding="utf-8")
     report(cases, providers, results, simulation, folder / "report.md")
-    bad_before = sum(1 for row in simulation if row["before"] and row["before"][2])
-    bad_after = sum(1 for row in simulation if row["after"] is None and row["before"])
     print(f"\nОтчёт: {folder / 'report.md'}")
-    print(f"Было бракованных ответов в чате: {bad_before} из {len(simulation)}; стало без ответа: {bad_after}")
+    print(summary(simulation))
 
 
 if __name__ == "__main__":

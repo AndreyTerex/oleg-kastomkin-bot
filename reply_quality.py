@@ -29,8 +29,12 @@ META = re.compile(
 CONTINUATION = re.compile(r"^\W*(?:а|и|ну и)\s+ещ[её]\b", re.IGNORECASE)
 # Подряд столько согласных в русском слове почти не бывает («взбзд…» — исключение, которое мы переживём).
 CONSONANTS = re.compile(r"[бвгджзйклмнпрстфхцчшщ]{6,}", re.IGNORECASE)
-# Латинская буква внутри русского слова (или наоборот): «пoмoщь» с латинской «o». «VPN-ом», «ADCшник» — можно.
-MIXED = re.compile(r"[а-яё][a-z]+[а-яё]|[a-z][а-яё]+[a-z]", re.IGNORECASE)
+# Латинская буква внутри русского слова (или наоборот): «пoмoщь» с латинской «o», «Наутиlus».
+# Латиница, а за ней русское окончание («VPN-ом», «ADCшник») — так пишут люди.
+MIXED = re.compile(r"[а-яё][a-z]|[a-z][а-яё]+[a-z]", re.IGNORECASE)
+# Буквы чужих письменностей посреди русской реплики: «уровень 6 у него приходит раньше, чем у тебя الجنود».
+FOREIGN = re.compile(r"[\u0370-\u03ff\u0590-\u06ff\u0900-\u0dff\u0e00-\u0eff\u1100-\u11ff\u3040-\u30ff"
+                     r"\u3130-\u318f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 # С чего часто начинают реплику — это не обращение к человеку, даже если похоже на чей-то ник.
 OPENERS = frozenset(
     "ладно слушай смотри короче окей давай блин кстати знаешь вообще честно погоди стоп ага угу эй так хм ой ах "
@@ -39,7 +43,8 @@ OPENERS = frozenset(
 STOP = frozenset(
     "это этот эта эти того тому тебе тебя меня мне себя себе тоже чтобы когда если только очень просто сейчас "
     "потом будет было были есть даже вообще может можно нужно надо какой какая какие какое просто вот так там "
-    "тут здесь всем всех всё все него неё нему ней ними него ещё уже хотя пока либо или чего чем где куда".split()
+    "тут здесь всем всех всё все него неё нему ней ними него ещё уже хотя пока либо или чего чем где куда "
+    "бери берите возьми давай лучше просто".split()
 )
 
 
@@ -123,6 +128,8 @@ def _matches(word: str, tokens: set[str]) -> bool:
 
 
 def _gibberish(reply: str) -> str | None:
+    if FOREIGN.search(reply):
+        return "буквы чужой письменности"
     for token in re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", reply):
         for part in re.split(r"['’-]", token):
             if MIXED.search(part):
@@ -168,6 +175,7 @@ def problem(reply: str, context: ReplyContext) -> str | None:
         reply_stems = _stems(text)
         if len(asked_stems) >= 2 and not reply_stems & asked_stems:
             for name, line in others[-8:]:
-                if line != context.question and len(reply_stems & (_stems(line) - asked_stems)) >= 3:
+                # Согласиться с чужим советом из чата можно; невпопад — когда ответ почти весь из чужой реплики.
+                if line != context.question and len(reply_stems & (_stems(line) - asked_stems)) >= 4:
                     return f"отвечает на другое сообщение ({name})"
     return None

@@ -134,11 +134,13 @@ LLM_DIRECT_RESERVE: float = min(1.0, max(0.0, _env_float("LLM_DIRECT_RESERVE", 0
 LLM_REQUEST_RESERVE: float = min(1.0, max(LLM_DIRECT_RESERVE, _env_float("LLM_REQUEST_RESERVE", 0.8)))
 # Модели от сильной к слабой (точные названия; по прогону tools/eval_models.py). На прямой вопрос сначала
 # спрашиваем сильные, а забракованный ответ переспрашиваем у более сильной. Неназванные — слабее всех.
+# Nemotron по знанию игры не хуже DeepSeek, но отвечает ~13 с и часто не укладывается в LLM_PROVIDER_TIMEOUT.
 LLM_STRONG_MODELS: list[str] = [
     model.strip() for model in os.getenv(
         "LLM_STRONG_MODELS",
-        "gemini-3.6-flash,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,openai/gpt-oss-120b,"
-        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,"
+        "deepseek-v4.1-flash:free,deepseek-v4-flash:free,gemini-3.5-flash-lite,openai/gpt-oss-120b,"
+        "nvidia/nemotron-3-ultra-550b-a55b:free,qwen/qwen3.8-27b",
     ).split(",") if model.strip()
 ]
 
@@ -214,11 +216,13 @@ VPN_FOR_DISCORD: bool = os.getenv("VPN_FOR_DISCORD", "0").strip().lower() not in
 VPN_FOR_DATABASE: bool = os.getenv("VPN_FOR_DATABASE", "1").strip().lower() not in ("0", "false", "no", "off", "нет")
 VPN_DB_PORT: int = _env_int("VPN_DB_PORT", VPN_PORT - 1)
 
-DEFAULT_LLM_ORDER = "gemini,groq,cloudflare,openrouter,tokenharbor,zai,huggingface,agentrouter,puter"
+# Cloudflare (GLM-4.7) ниже TokenHarbor и OpenRouter: в прогоне tools/eval_models.py он чаще всех писал бессвязное.
+DEFAULT_LLM_ORDER = "gemini,groq,tokenharbor,openrouter,cloudflare,zai,huggingface,agentrouter,puter"
 # Watchtower сохраняет окружение контейнера, в том числе прежние значения по умолчанию из Compose.
 _PREVIOUS_COMPOSE_ORDERS = {
     "groq,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter",
     "groq,cloudflare,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter",
+    "gemini,groq,cloudflare,openrouter,tokenharbor,zai,huggingface,agentrouter,puter",
 }
 
 
