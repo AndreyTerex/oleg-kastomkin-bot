@@ -24,7 +24,8 @@ def test_order_providers_follows_llm_order_and_keeps_model_order():
 def test_default_chain_starts_with_gemini_then_groq_and_cloudflare():
     import config
 
-    assert config.LLM_ORDER[:3] == ["gemini", "groq", "cloudflare"]
+    assert config.LLM_ORDER[:3] == ["gemini", "groq", "tokenharbor"]
+    assert config.LLM_ORDER.index("cloudflare") > config.LLM_ORDER.index("openrouter")
     assert "vercel" not in config.LLM_ORDER
     assert config.GEMINI_MODELS[:2] == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert config.GROQ_MODELS[0] == "openai/gpt-oss-120b"
@@ -37,7 +38,7 @@ def test_verified_update_migrates_only_old_compose_defaults(monkeypatch):
     old = "groq,openrouter,tokenharbor,gemini,zai,huggingface,agentrouter,puter"
     for previous in (old, old.replace("groq,", "groq,cloudflare,")):
         monkeypatch.setenv("LLM_ORDER", previous)
-        assert config.provider_order()[:3] == ["gemini", "groq", "cloudflare"]
+        assert config.provider_order()[:3] == ["gemini", "groq", "tokenharbor"]
         monkeypatch.setenv("LLM_ORDER_OVERRIDE", previous)
         assert config.provider_order() == previous.split(",")
         monkeypatch.delenv("LLM_ORDER_OVERRIDE")

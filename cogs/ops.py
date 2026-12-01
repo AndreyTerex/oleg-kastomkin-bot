@@ -32,6 +32,7 @@ from discord.ext import commands, tasks
 
 import config
 import datasync
+from llm import PRIORITY_TITLES, REQUEST, daily_limit, reserve
 import feedback
 import netroute
 from storage import shared_backend
@@ -46,9 +47,6 @@ LOOP_STALL_SECONDS = 180
 ERROR_ALERT_EVERY = 600
 VPN_DOWN_ALERT_AFTER = 600
 LLM_DOWN_ALERT_AFTER = 300
-# Примерные бесплатные суточные лимиты Gemini — только для подсказки в /oleg-status.
-GEMINI_SCARCE_LIMIT = 20
-GEMINI_LITE_LIMIT = 500
 
 _IP = re.compile(r"\b(?!127\.0\.0\.1\b)\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I)
@@ -159,11 +157,37 @@ def last_backup(data_dir: str | os.PathLike[str]) -> tuple[str, float] | None:
     return days[-1].name, days[-1].stat().st_mtime
 
 
-def usage_hint(provider, used: int) -> str:
-    if provider.name != "gemini":
-        return f"{used} сегодня" if used else ""
-    limit = GEMINI_LITE_LIMIT if "lite" in provider.model else GEMINI_SCARCE_LIMIT
-    return f"{used}/{limit} сегодня"
+def usage_hint(provider, used: int, rejected: int = 0) -> str:
+    """Запросы за сегодня (из суточного лимита, если он известен) и сколько ответов модели забраковали."""
+    limit = daily_limit(provider)
+    parts = [f"{used}/{limit} сегодня" if limit is not None else f"{used} сегодня" if used else ""]
+    if rejected:
+        parts.append(f"брак {rejected}")
+    return " · ".join(part for part in parts if part)
+
+
+def budget_lines(client) -> list[str]:
+    """Остаток суточного лимита сильных моделей и сколько из него держим для прямых вопросов."""
+    lines = []
+    for provider in client.providers:
+        limit = daily_limit(provider)
+        if limit is None or not provider.scarce:
+            continue
+        left = client.budget_left(provider)
+        held = min(reserve(limit, REQUEST), left)
+        lines.append(f"`{provider.model}` — осталось ~{left} из {limit}"
+                     + (f", {held} держу для вопросов" if held else ""))
+    return lines
+
+
+def last_reply_text(client) -> str:
+    last = getattr(client, "last_reply", None)
+    if last is None:
+        return "с запуска ещё не отвечала"
+    text = f"`{last.model}` <t:{int(last.at)}:R> · {PRIORITY_TITLES.get(last.priority, '—')}"
+    if last.rejected:
+        text += f" · до этого забраковала {last.rejected}"
+    return text
 
 
 def uptime_text(seconds: float) -> str:
@@ -351,13 +375,20 @@ class Ops(commands.Cog):
         else:
             lines = []
             for provider, state in client.provider_states():
-                hint = usage_hint(provider, client.requests_today(provider.label))
+                hint = usage_hint(provider, client.requests_today(provider.label),
+                                  client.rejections_today(provider.label))
                 mark = "🟢" if state == "готова" else "🟡"
                 lines.append(f"{mark} `{provider.label}` — {state}" + (f" · {hint}" if hint else ""))
             models = "\n".join(lines)
             if client.all_blocked():
                 embed.color = WARNING
         embed.add_field(name="Нейросети (по порядку)", value=models[:1024], inline=False)
+        if client is not None and client.enabled:
+            embed.add_field(name="Последний ответ", value=last_reply_text(client), inline=False)
+            budget = budget_lines(client)
+            if budget:
+                embed.add_field(name="Лимит сильных моделей (сброс в 00:00 по Тихоокеанскому)",
+                                value="\n".join(budget)[:1024], inline=False)
         chat = self.bot.get_cog("Chat")
         if chat is not None and guild_id is not None:
             embed.add_field(name="Что заходит", value=feedback.summary(chat.store, guild_id)[:1024], inline=False)
