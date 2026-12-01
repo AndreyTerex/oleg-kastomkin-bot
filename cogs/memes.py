@@ -1,8 +1,9 @@
 """Мемы про сервер: «Олег, кинь мем», «сделай мем про Геру», иногда — сама в болтливом канале.
 
-Подписи придумывает нейросеть по свежему чату, памяти и статистике; картинку рисует memes.py:
-аватарка участника или сплэш-арт чемпиона. Тех, кто попросил не подкалывать (/oleg-ignore-me),
-на мемах нет.
+Код собирает настоящие факты (реплики из свежего чата, цифры кастомок, сбор, потные и заечки, память Олежки)
+и по истории мемов сервера выбирает героя, зацепку и формат, которых давно не было (meme_mix.py).
+Нейросеть пишет три варианта подписи, берём лучший; картинку рисует memes.py.
+Тех, кто попросил не подкалывать (/oleg-ignore-me), на мемах нет — ни на картинке, ни в подписи, ни в «скриншоте».
 """
 from __future__ import annotations
 
@@ -20,8 +21,10 @@ from discord.ext import commands
 
 import feedback
 import lobby_requests
+import meme_mix
 import memes
-import persona
+import stats as stats_module
+import sweat
 from champions import POOL, ChampionsUnavailable
 from llm import LLMUnavailable
 
@@ -44,7 +47,11 @@ REQUEST_COOLDOWN = 45  # по запросу — не чаще раза в 45 с
 CHANNEL_COOLDOWN = 40 * 60  # сама — не чаще раза в 40 минут
 CHAT_CHANCE = 0.015
 QUIZ_CHANCE = 0.2
-GENERATION_TIMEOUT = 25
+GENERATION_TIMEOUT = 45  # три варианта подписи и картинки; у самой нейросети свой срок
+HISTORY_KEY = "meme_history"
+STATS_DAYS = 90
+# Эти форматы — про самого героя: картинка всегда его аватарка, а не то, что назвала модель.
+OWN_PICTURE = ("quote", "news", "statcard")
 SPLASH_URL = "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{champion_id}_0.jpg"
 PICTURE_BYTES = 6 * 1024 * 1024
 MAKE_VERB = re.compile(
@@ -74,6 +81,7 @@ class Memes(commands.Cog):
         self.busy: set[int] = set()
         self.pending: set[asyncio.Task] = set()
         self._session: aiohttp.ClientSession | None = None
+        self._local_history: dict = {}
 
     async def cog_unload(self) -> None:
         for task in tuple(self.pending):
@@ -153,7 +161,7 @@ class Memes(commands.Cog):
         chat = self.chat()
         try:
             async with channel.typing() if explicit else _null():
-                made = await asyncio.wait_for(self._make(chat, channel, message, subject, hero),
+                made = await asyncio.wait_for(self._make(chat, channel, message, subject, hero, explicit=explicit),
                                               GENERATION_TIMEOUT)
             if isinstance(made, str):
                 if explicit:
@@ -184,87 +192,175 @@ class Memes(commands.Cog):
         finally:
             self.busy.discard(channel.id)
 
-    async def _make(self, chat, channel, message, subject: str, hero):
+    async def _make(self, chat, channel, message, subject: str, hero, *, explicit: bool = True):
         guild = channel.guild
-        people = await self._people(chat, channel, message, hero)
-        if not people:
-            return "Не вижу, про кого тут делать мем, — поболтайте немного, и я придумаю."
-        lines = await self._chat_lines(chat, message)
-        named = self._named_target(subject, guild, chat, author=getattr(message, "author", None))
+        lines, speakers = await self._history(chat, message)
+        people = self._people(chat, message, speakers, hero)
+        author = getattr(message, "author", None)
+        named = self._named_target(subject, guild, chat, author=author)
         if named is False:
             return OPTED_OUT_LINE
         if named is not None:
             people.setdefault(named.id, named)
-        facts = []
-        for member in people.values():
-            fact = f"- {member.display_name}"
-            record = chat.player_stats(guild.id, member.id)
-            if record is not None:
-                fact += f": статистика кастомок {record.describe()}{chat.sweat_note(member.id, record)}"
-            remembered = chat.memory.about(guild.id, member.id)[-3:]
-            if remembered:
-                fact += "; помню: " + "; ".join(remembered)
-            facts.append(fact)
-        order = ""
+        if not people:
+            return "Не вижу, про кого тут делать мем, — поболтайте немного, и я придумаю."
+        banned = _banned_names(chat, guild)
+        lines = [line for line in lines if not _mentions(line, banned)]
+        chat_pairs = [pair for pair in map(_split_line, lines) if pair]
+        persons = self._persons(chat, guild, people, chat_pairs)
+        facts = meme_mix.build_facts(persons, chat_pairs)
+        forced_hero, kind, order = None, None, ""
         if hero is not None:
-            order = subject
+            forced_hero, kind = hero.id, "quiz"
+            facts += meme_mix.build_facts([], [], order=subject, order_hero=hero.id, order_kind="quiz",
+                                          heroes=[p for p in persons if p.id == hero.id])
         elif named is not None:
-            order = f"Мем заказали про {named.display_name}. Он и должен быть на картинке или в подписи."
+            forced_hero = named.id
+            order = f"Мем заказали про {named.display_name}. Он и должен быть героем мема."
+            if not any(fact.hero_id == named.id for fact in facts):
+                facts.append(meme_mix.Fact(
+                    "order", named.id, _one_line(named.display_name),
+                    f"Мем заказали про {named.display_name}; свежих фактов о нём нет — шути про то, как он играет "
+                    "кастомки с друзьями, без выдуманных событий"))
         elif subject:
-            order = f"Мем заказали на тему: {subject}"
+            kind, order = "order", f"Мем заказали на тему: {subject}"
+            requester = author.id if author is not None and author.id in people else None
+            facts += meme_mix.build_facts([], [], order=order, order_hero=requester, heroes=persons)
+        if not facts:
+            facts = [meme_mix.Fact("order", p.id, p.name, f"{p.name} сейчас болтает в чате сервера") for p in persons]
+        history = self._meme_history(chat, guild.id)
+        fact, fmt = meme_mix.choose(facts, history, hero_id=forced_hero, kind=kind)
+        used = [h.get("top", "") for h in history if h.get("hero") == fact.hero_id and h.get("top")][-3:]
+        prompt = _prompt(fact, fmt, facts, lines, people, order, used)
+        # Что заходит этой компании (реакции на прошлые мемы) — подсказка модели, не приказ.
         taste = feedback.meme_hint(getattr(chat, "store", None), guild.id, memes.FORMATS)
-        prompt = "\n\n".join(part for part in (
-            f"<people>\n" + "\n".join(facts) + "\n</people>",
-            f"<taste>{taste}</taste>" if taste else "",
-            f"<chat>\n" + "\n".join(lines[-20:]) + "\n</chat>" if lines else "",
-            f"<order>{order}</order>" if order else "",
-            f"<task>{memes.PLAN_TASK}</task>",
-        ) if part)
-        # Короткий отдельный system-промпт: длинная персона чата сбивала слабые модели с задачи.
-        reply = await chat.client.complete(memes.SYSTEM, prompt, temperature=0.9, economy=not order,
-                                           validate=lambda text: memes.parse_plan(text) is not None)
-        plan = memes.parse_plan(reply.text)
+        if taste:
+            prompt = f"<taste>{taste}</taste>\n\n{prompt}"
+        # Заказанный мем («Олег, кинь мем») может взять и сильные модели с маленьким суточным лимитом.
+        reply = await chat.client.complete(
+            memes.SYSTEM, prompt, temperature=1.0, economy=not explicit,
+            validate=lambda text: bool(memes.parse_variants(text, fmt, quotes=fact.quotes, banned=banned)[0]))
+        plans, best = memes.parse_variants(reply.text, fmt, quotes=fact.quotes, banned=banned)
+        plan = meme_mix.pick_best(plans, best, fact, [h.get("top", "") for h in history])
         if plan is None:
             return "Не придумалось — попробуй ещё раз."
-        first, author = await self._picture(plan.picture, people)
-        # Модель назвала не того или не то («трон», «тапок»): картинка — тот, про кого мем, иначе автор.
-        for fallback in (named, hero, getattr(message, "author", None)):
+        plan = memes.with_facts(plan, window=fact.window, rows=fact.rows)
+        star = people.get(fact.hero_id)
+        first, second, shown = await self._pictures(plan, star, people, (named, hero, author))
+        log.info("Мем: модель %s, %s про %s (%s), вариантов %d, картинка «%s»",
+                 reply.model, fmt, fact.hero, fact.kind, len(plans), plan.picture)
+        image = await asyncio.to_thread(memes.render, plan, first, second, author=shown)
+        meme_mix.remember(history, fact, fmt, plan.caption)
+        saver = getattr(chat, "save_reply_history", None)
+        if saver is not None:
+            await saver()  # тот же oleg.json; ошибки записи он сам переживает
+        return image, plan
+
+    async def _pictures(self, plan, star, people, fallbacks):
+        """Картинки мема и имя автора. Свои форматы — аватарка героя; иначе то, что назвала модель."""
+        first, shown = None, _one_line(star.display_name) if star is not None else ""
+        if plan.format not in OWN_PICTURE and plan.picture:
+            first, _named_as = await self._picture(plan.picture, people)
+        # Модель назвала не того или не то («трон», «тапок»): картинка — тот, про кого мем, иначе заказчик.
+        for member in (star, *fallbacks):
             if first is not None:
                 break
-            if fallback is not None and fallback.id in people:
-                first, author = await _avatar(fallback), fallback.display_name
+            if member is not None and member.id in people:
+                first = await _avatar(member)
         if first is None:
             first, _ = await self._random_champion()
         second = None
-        if plan.format == "versus":
+        if plan.format in ("versus", "drake"):
             second = (await self._picture(plan.picture2, people))[0] or (await self._random_champion())[0]
-        log.info("Мем: модель %s, %s, картинка «%s»", reply.model, plan.format, plan.picture)
-        image = await asyncio.to_thread(memes.render, plan, first, second, author=author)
-        return image, plan
+        return first, second, shown
 
-    async def _people(self, chat, channel, message, hero) -> dict[int, discord.Member]:
+    @staticmethod
+    async def _history(chat, message) -> tuple[list[str], dict]:
+        if message is None:
+            return [], {}
+        try:
+            return await chat.collect_history(message)
+        except (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError):
+            return [], {}
+
+    @staticmethod
+    def _people(chat, message, speakers, hero) -> dict[int, discord.Member]:
         """Участники свежего разговора, которых можно изображать."""
         people: dict[int, discord.Member] = {}
         if hero is not None and not chat.opted_out(hero.id):
             people[hero.id] = hero
         if message is not None:
-            try:
-                _, speakers = await chat.collect_history(message)
-            except (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError):
-                speakers = {}
             for member in (message.author, *speakers.values(), *getattr(message, "mentions", ())):
                 if isinstance(member, discord.Member) and not member.bot and not chat.opted_out(member.id):
                     people.setdefault(member.id, member)
         return people
 
-    async def _chat_lines(self, chat, message) -> list[str]:
-        if message is None:
-            return []
+    def _persons(self, chat, guild, people, chat_pairs) -> list[meme_mix.Person]:
+        """Настоящие факты о каждом: что писал, цифры кастомок, серия, соперник, сбор, память."""
+        stats_cog = self.bot.get_cog("Stats")
+        games: list[dict] = []
+        if stats_cog is not None:
+            try:
+                games = stats_cog.stats.games_since(guild.id, time.time() - STATS_DAYS * 86400)
+            except (ValueError, KeyError, AttributeError):
+                games = []
+        lobby = self._lobby_notes(guild)
+        day_ago = time.time() - 86400
+        persons = []
+        for member in people.values():
+            name = _one_line(member.display_name)
+            record = chat.player_stats(guild.id, member.id)
+            day = [g for g in games if g.get("at", 0) >= day_ago and member.id in g["winners"] + g["losers"]]
+            nemesis = ""
+            if games:
+                rival, _victim = stats_module.rivals(games, member.id)
+                other = guild.get_member(rival.user_id) if rival is not None else None
+                if other is not None and not chat.opted_out(other.id):
+                    nemesis = f"{_one_line(other.display_name)} ({rival.wins}:{rival.losses})"
+            has_games = record is not None and getattr(record, "games", 0) > 0
+            persons.append(meme_mix.Person(
+                id=member.id, name=name, said=[text for who, text in chat_pairs if who == name], record=record,
+                results=[won for won, _delta in stats_module.player_games(games, member.id)],
+                today=(sum(member.id in g["winners"] for g in day), len(day)), nemesis=nemesis,
+                sweat=(sweat.title(record) or "") if has_games else "",
+                chill=has_games and sweat.is_chill(record),
+                lobby=lobby.get(member.id, ""), memory=list(chat.memory.about(guild.id, member.id)),
+            ))
+        return persons
+
+    def _lobby_notes(self, guild) -> dict[int, str]:
+        """Кто как записан на ближайший сбор."""
+        lobby_cog = self.bot.get_cog("Lobby")
+        if lobby_cog is None:
+            return {}
         try:
-            lines, _ = await chat.collect_history(message)
-        except (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError):
-            return []
-        return lines
+            found = lobby_cog.latest_open_record(guild)
+        except (KeyError, AttributeError, TypeError):
+            return {}
+        if not found:
+            return {}
+        record = found[1]
+        when = f"на {record['time']}" if record.get("time") else "ближайший"
+        going, target = len(record.get("in") or []), record.get("target")
+        texts = {
+            "in": f"записался играть на сбор {when}" + (f" (пока записались {going} из {target})" if target else ""),
+            "sub": f"записан в запас на сбор {when}",
+            "out": f"отметил, что не сможет прийти на сбор {when}",
+        }
+        notes = {}
+        for key, text in texts.items():
+            for user_id in record.get(key) or []:
+                try:
+                    notes[int(user_id)] = text
+                except (TypeError, ValueError):
+                    continue
+        return notes
+
+    def _meme_history(self, chat, guild_id: int) -> list[dict]:
+        """Последние мемы сервера (герой, зацепка, формат, подпись) — в oleg.json, рядом с историей реплик."""
+        store = getattr(chat, "store", None)
+        data = store.data if store is not None else self._local_history
+        return data.setdefault(HISTORY_KEY, {}).setdefault(str(guild_id), [])
 
     @staticmethod
     def _named_target(subject: str, guild, chat, *, author=None):
@@ -330,8 +426,13 @@ class Memes(commands.Cog):
             async with self._session.get(url) as response:
                 if response.status != 200:
                     return None
-                data = await response.content.read(PICTURE_BYTES + 1)
-                return data if len(data) <= PICTURE_BYTES else None
+                # read(n) отдаёт только то, что уже пришло (~16 КБ), — обрезанный JPEG выходил серым квадратом.
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    data += chunk
+                    if len(data) > PICTURE_BYTES:
+                        return None
+                return bytes(data)
         except (aiohttp.ClientError, TimeoutError, OSError):
             return None
 
@@ -343,6 +444,62 @@ class Memes(commands.Cog):
             await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             pass
+
+
+def _one_line(text: str) -> str:
+    """Ник так же, как его пишет история чата (one_line в cogs/chat.py)."""
+    return " ".join((text or "").split()).replace("<", "‹").replace(">", "›")
+
+
+def _split_line(line: str) -> tuple[str, str] | None:
+    """«Ник ↪ Кому: текст» из истории чата → (ник, текст); паузы и пустое — None."""
+    if line.startswith("— прошло"):
+        return None
+    who, sep, text = line.partition(": ")
+    if not sep or not text.strip():
+        return None
+    who = who.split(" ↪ ")[0]
+    return (memes.OLEG_NAME if who == "Олег (ты)" else who), text.strip()
+
+
+def _banned_names(chat, guild) -> tuple[str, ...]:
+    """Ники тех, кто попросил не трогать: их нет ни в подписях, ни в «скриншотах» переписки."""
+    names = set()
+    for member in getattr(guild, "members", ()):
+        if getattr(member, "bot", False) or not chat.opted_out(member.id):
+            continue
+        for name in (member.display_name, member.name, getattr(member, "global_name", None)):
+            if name and len(name.strip()) >= 3:
+                names.add(name.strip())
+    return tuple(sorted(names))
+
+
+def _mentions(text: str, names) -> bool:
+    lowered = text.casefold()
+    return any(name.casefold() in lowered for name in names)
+
+
+def _prompt(fact, fmt: str, facts, lines: list[str], people, order: str, used=()) -> str:
+    """Задание модели: уже выбранные герой, зацепка и формат плюс фон, на котором шутка понятнее."""
+    more = [f.text for f in facts if f.hero_id == fact.hero_id and f.kind != fact.kind][:4]
+    names = ", ".join(_one_line(m.display_name) for m in people.values())
+    parts = [
+        f"<hero>{fact.hero}</hero>",
+        f"<fact>{fact.text}</fact>",
+        ("<more>Ещё о герое (фон, не тема мема):\n" + "\n".join(f"- {t}" for t in more) + "\n</more>") if more else "",
+        ("<quotes>\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(fact.quotes)) + "\n</quotes>")
+        if fmt == "quote" else "",
+        ("<window>\n" + "\n".join(f"{w}: {t}" for w, t in fact.window) + "\n</window>") if fmt == "chat" else "",
+        ("<rows>\n" + "\n".join(f"{label}: {value}" for label, value in fact.rows) + "\n</rows>")
+        if fmt == "statcard" else "",
+        f"<people>{names}</people>",
+        ("<chat>Свежий чат (фон, не тема мема):\n" + "\n".join(lines[-12:]) + "\n</chat>") if lines else "",
+        f"<order>{order}</order>" if order else "",
+        ("<used>Эти мемы про героя уже были — не повторяй ни их слов, ни их мысли:\n"
+         + "\n".join(f"- {caption}" for caption in used) + "\n</used>") if used else "",
+        memes.plan_prompt(fmt),
+    ]
+    return "\n\n".join(part for part in parts if part)
 
 
 def _find_members(name: str, candidates) -> list:
