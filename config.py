@@ -216,6 +216,10 @@ SHARED_STATE_KEY: str = os.getenv("SHARED_STATE_KEY", "oleg").strip()
 # на локальной копии в data/ (local_mirror.py). Без базы проверяем её раз в DATABASE_RETRY_MINUTES минут.
 DATABASE_WAIT_SECONDS: int = max(0, _env_int("DATABASE_WAIT_SECONDS", 60))
 DATABASE_RETRY_MINUTES: int = max(1, _env_int("DATABASE_RETRY_MINUTES", 5))
+# Два экземпляра на одной базе: главным становится тот, у кого работает Gemini (сильные модели). Слабый уступает
+# освободившуюся базу сильному, а сильный забирает её у простаивающего слабого. 0 — кто первый, тот и главный.
+PREFER_STRONG_INSTANCE: bool = os.getenv("PREFER_STRONG_INSTANCE", "1").strip().lower() not in (
+    "0", "false", "no", "off", "нет")
 
 # Канал для тревог (ошибки, VPN лежит, все нейросети на лимите). Пусто — тревоги не шлются, /oleg-status работает.
 ALERT_CHANNEL_ID: int = _env_int("ALERT_CHANNEL_ID")

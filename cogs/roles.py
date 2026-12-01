@@ -153,6 +153,7 @@ class Roles(commands.Cog):
             )
             return
 
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await target.send(embed=build_panel_embed(), view=LaneRolesView())
         await respond(interaction, f"Панель выбора линий опубликована в {target.mention}.")
 

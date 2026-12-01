@@ -444,7 +444,9 @@ async def _fetch_subscription(name: str, url: str) -> str | None:
     # У крупных подписок длинные заголовки с описанием профиля. Лимит относится
     # только к клиенту подписки. Ссылка и заголовки не попадают в журнал.
     try:
-        async with asyncio.timeout(25), aiohttp.ClientSession(max_field_size=65536, max_line_size=65536) as session:
+        from netroute import connector  # запасной DNS: подписка скачивается и при молчащем Docker DNS
+        async with asyncio.timeout(25), aiohttp.ClientSession(max_field_size=65536, max_line_size=65536,
+                                                              connector=connector()) as session:
             for _ in range(6):
                 if urlsplit(url).scheme.lower() != "https":
                     log.warning("VPN: %s требует HTTPS", name)
