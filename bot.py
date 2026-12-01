@@ -15,6 +15,7 @@ from discord.ext import commands
 import champions
 import config
 import datasync
+import health
 import local_mirror
 from llm import build_providers
 import portraits
@@ -40,6 +41,7 @@ def _expired_view_error(original):
     """Кнопки и меню: «Discord не дождался ответа» — одна строка в логе, а не трассировка."""
     async def on_error(self, interaction, error, item):
         if interaction_expired(error):
+            health.interaction_expired("button")
             log.warning("Нажатие «%s» не успело получить ответ: %s", getattr(item, "label", None) or
                         getattr(item, "placeholder", None) or type(item).__name__, getattr(error, "text", error))
             return
@@ -49,7 +51,7 @@ def _expired_view_error(original):
 
 discord.ui.View.on_error = _expired_view_error(discord.ui.View.on_error)
 
-EXTENSIONS = ("cogs.roles", "cogs.scrim", "cogs.stats", "cogs.lobby", "cogs.extras", "cogs.chat", "cogs.memes", "cogs.vpn_admin", "cogs.ops", "cogs.matchday", "cogs.sync", "cogs.profile", "cogs.quiz", "cogs.patchnotes")
+EXTENSIONS = ("cogs.roles", "cogs.scrim", "cogs.stats", "cogs.lobby", "cogs.extras", "cogs.chat", "cogs.memes", "cogs.vpn_admin", "cogs.ops", "cogs.health", "cogs.matchday", "cogs.sync", "cogs.profile", "cogs.quiz", "cogs.patchnotes")
 
 
 class ScrimBot(commands.Bot):
@@ -395,6 +397,7 @@ class ScrimBot(commands.Bot):
             return
         if interaction_expired(error):
             # Discord не дождался ответа (3 секунды) — ответить уже нельзя, это не ошибка команды.
+            health.interaction_expired("command")
             log.warning("Команда /%s не успела ответить: %s", getattr(interaction.command, "name", "?"),
                         getattr(getattr(error, "original", error), "text", error))
             return

@@ -35,6 +35,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
+import health
 import persona
 from cogs.lobby import KIND_SCRIM, KIND_TITLES
 from lobby_state import RosterError
@@ -591,8 +592,11 @@ class Chat(commands.Cog):
             await self.save_reply_history()
         except asyncio.TimeoutError:
             if called:
+                health.chat_failure()
                 await self.notice_outage(message)
         except LLMUnavailable as error:
+            if called:
+                health.chat_failure()
             if error.daily:
                 self.sleep_until = time.time() + max(error.retry_after, 60)
                 if called and not self.sleep_announced:
