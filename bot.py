@@ -37,9 +37,10 @@ RESTART_DELAY_MIN = 5
 RESTART_DELAY_MAX = 60
 RESTART_RESET_AFTER = 600
 # Сильный экземпляр (у него работает Gemini) главнее в общей базе (PREFER_STRONG_INSTANCE=0 — выключить):
-# слабый, дождавшись свободной базы, уступает её сильному ещё WEAK_GRACE_SECONDS, а сильный резервный забирает базу
-# у слабого владельца, простаивающего дольше TAKEOVER_IDLE_SECONDS (не чаще раза в TAKEOVER_COOLDOWN).
-WEAK_GRACE_SECONDS = 25
+# слабый, увидев, что база освободилась после владельца с Gemini (тот, например, перезапускается после обновления),
+# ждёт ещё WEAK_GRACE_SECONDS, чтобы сильный вернулся первым; сильный резервный забирает базу у слабого владельца,
+# простаивающего дольше TAKEOVER_IDLE_SECONDS (не чаще раза в TAKEOVER_COOLDOWN).
+WEAK_GRACE_SECONDS = 45
 TAKEOVER_IDLE_SECONDS = 90
 TAKEOVER_COOLDOWN = 1800
 # Простаивающую сессию владельца сервер закрывает через 3 минуты, и замок достаётся резервному экземпляру. Сильный
@@ -93,7 +94,7 @@ class ScrimBot(commands.Bot):
         self.shared_other_owner = False
         # Почему этот экземпляр владеет базой или ждёт в резерве — для /oleg-status.
         self.shared_role: str | None = None
-        self.last_takeover = 0.0
+        self.last_takeover: float | None = None  # monotonic() на свежей машине меньше TAKEOVER_COOLDOWN — не 0
         # Когда (monotonic) последний раз видели второй экземпляр на той же базе.
         self.saw_other_instance: float | None = None
         self.keepalive_task: asyncio.Task | None = None
@@ -139,7 +140,7 @@ class ScrimBot(commands.Bot):
         waited = 0
         unreachable_since: float | None = None
         offline_refused_logged: float | None = None  # monotonic() считает от загрузки системы — не 0
-        seen_busy = grace_done = False
+        holder_was_strong = grace_done = False
         while True:
             connection_done = threading.Event()
             strong, why = await netroute.gemini_strength()
@@ -191,9 +192,9 @@ class ScrimBot(commands.Bot):
             else:
                 unreachable_since = None
                 try:
-                    if config.PREFER_STRONG_INSTANCE and seen_busy and not strong and not grace_done:
-                        # База освободилась после ожидания, а у этого экземпляра нет Gemini: даём сильному
-                        # (он проверяет базу раз в SHARED_RETRY_SECONDS) забрать её первым.
+                    if config.PREFER_STRONG_INSTANCE and holder_was_strong and not strong and not grace_done:
+                        # Базой владел экземпляр с Gemini, а у этого его нет: даём сильному (перезапуск после
+                        # обновления, смена сети) вернуться первым. Владелец был без Gemini — берём базу сразу.
                         grace_done = True
                         if await backend.arun("holder") is None:
                             await backend.aclose()
@@ -208,7 +209,7 @@ class ScrimBot(commands.Bot):
                             log.info("Общая база освободилась после %d с ожидания", waited)
                         self.shared_role = f"владеет записью ({why})"
                         return backend
-                    seen_busy, grace_done = True, False
+                    grace_done = False
                     self.saw_other_instance = time.monotonic()
                     # Отказ в праве записи уже подтверждён, даже если запрос имени владельца зависнет.
                     self.shared_other_owner = True
@@ -233,7 +234,7 @@ class ScrimBot(commands.Bot):
                     log.warning("Общая база: не удалось проверить право записи (%s). Жду базу.", error)
                     await asyncio.sleep(SHARED_RETRY_SECONDS)
                     continue
-                holder_strong = holder_is_strong(holder)
+                holder_strong = holder_was_strong = holder_is_strong(holder)
                 plan = ""
                 if config.PREFER_STRONG_INSTANCE and strong and not holder_strong:
                     plan = (f" У того экземпляра Gemini не отмечен, а у этого {why}: заберу базу, как только он "
@@ -256,7 +257,8 @@ class ScrimBot(commands.Bot):
         """Этот экземпляр сильный (работает Gemini), а базой владеет слабый и простаивает: забираем базу.
         Единственный владелец сохраняется — замок общий, слабый при следующем событии увидит чужой замок,
         ничего не запишет и уйдёт в резерв. Не чаще раза в TAKEOVER_COOLDOWN: без «пинг-понга»."""
-        if not config.PREFER_STRONG_INSTANCE or time.monotonic() - self.last_takeover < TAKEOVER_COOLDOWN:
+        if not config.PREFER_STRONG_INSTANCE or (
+                self.last_takeover is not None and time.monotonic() - self.last_takeover < TAKEOVER_COOLDOWN):
             return False
         from shared_state import SharedStateError
         try:

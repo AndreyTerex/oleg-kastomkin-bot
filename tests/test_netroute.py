@@ -549,6 +549,16 @@ def test_weak_standby_lets_strong_instance_take_freed_database(monkeypatch, tmp_
     assert "жду ещё" in caplog.text and "(с Gemini)" in caplog.text
 
 
+def test_weak_standby_takes_database_at_once_after_weak_owner(monkeypatch, tmp_path):
+    FakeBackend.script = [
+        {"acquire": False, "lock_holder": "oleg:aaa, подключён 5 с назад"},  # владелец тоже без Gemini
+        {"acquire": True},
+    ]
+    bot = _bot(monkeypatch, tmp_path, strong=False)
+    assert asyncio.run(bot.acquire_shared(FakeBackend, FakeError, _direct_call)) is not None
+    assert "holder" not in [name for name, _ in FakeBackend.calls]  # уступать некому — без лишнего ожидания
+
+
 def test_strong_standby_takes_database_from_idle_weak_owner(monkeypatch, tmp_path, caplog):
     FakeBackend.script = [{"acquire": False, "take_over_idle": True}]
     bot = _bot(monkeypatch, tmp_path, strong=True)

@@ -207,7 +207,8 @@ class SharedState:
                 log.info("Общая база: туннель VPN бота снова работает")
             self.via_tunnel = not direct
             self.hostaddr_used = "hostaddr" in params and direct
-            DATABASE.ok(DIRECT if direct else VPN)
+            if self._tunnel_port:  # выбор есть только при туннеле: без него все попытки напрямую
+                DATABASE.ok(DIRECT if direct else VPN)
             return connection
 
     def _fallback_hostaddr(self) -> str | None:
