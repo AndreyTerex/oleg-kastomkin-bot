@@ -55,14 +55,27 @@ TYPO_WORD_MIN = 6
 # В «гамма-излучение» дефис может быть разделителем слов, в «a-b» он значим.
 WORD_HYPHEN = re.compile(r"(?<=[^\W\d_]{2})-(?=[^\W\d_]{2})")
 TYPOGRAPHY = str.maketrans({"’": "'", "‐": "-", "‑": "-"})
+# These unit symbols use case-sensitive prefixes, e.g. MW and mW.
+UNIT_SYMBOL = (r"(?i:(?:[кмнгтпµμkmgtnpu]|мк)?"
+               r"(?:Вт|Гц|Па|Дж|Ом|Б|бит|г|м|с|л|В|А|W|Hz|Pa|J|Ω|B|bit|g|m|s|L|V|A))")
+_MEASURE_SYMBOL = re.compile(rf"[+−-]?\d+(?:[.,/]\d+)?\s*({UNIT_SYMBOL})")
 
 
-def _answer_text(text: str) -> str:
-    folded = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+def _unit_symbol(text: str) -> str | None:
+    match = _MEASURE_SYMBOL.fullmatch(_surface_text(text))
+    return match[1] if match else None
+
+
+def _surface_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", text)
     folded = folded.translate(TYPOGRAPHY).strip().rstrip(".!?…").strip()
     if folded.startswith("«") and folded.endswith("»") or folded.startswith('"') and folded.endswith('"'):
         folded = folded[1:-1]
     return " ".join(WORD_HYPHEN.sub(" ", folded).replace("−", "-").split())
+
+
+def _answer_text(text: str) -> str:
+    return _surface_text(text).casefold().replace("ё", "е")
 
 
 def _clear_typo(typed: str, word: str) -> bool:
@@ -83,9 +96,12 @@ def is_correct(guess: str, answer: str, aliases: tuple[str, ...] = ()) -> bool:
     attempt = _answer_text(guess).split()
     if not attempt:
         return False
+    attempt_unit = _unit_symbol(guess)
     for option in (answer, *aliases):
+        if attempt_unit != _unit_symbol(option):
+            continue
         target = _answer_text(option).split()
-        if attempt == target:
+        if attempt == target or (attempt_unit and "".join(attempt) == "".join(target)):
             return True
         if len(attempt) == len(target):
             differences = [(a, b) for a, b in zip(attempt, target) if a != b]

@@ -272,15 +272,21 @@ def _parse_article(source, url, body):
     return article.document()
 
 
+def canonical_article_url(topic, url):
+    source = _SOURCES.get(topic)
+    if source is None or not isinstance(url, str):
+        return None
+    base = f"https://{source.host}/"
+    return _article_url(source, base, url) if url.startswith(base) else None
+
+
 async def read_document(session, topic, url):
     """Re-open a saved publisher article using the same allowlist as discovery."""
-    source = _SOURCES[topic]
-    base = f"https://{source.host}/"
-    if not isinstance(url, str) or not url.startswith(base):
-        return None
-    canonical = _article_url(source, base, url)
+    canonical = canonical_article_url(topic, url)
     if canonical is None:
         return None
+    source = _SOURCES[topic]
+    base = f"https://{source.host}/"
     try:
         result = await _fetch(session, canonical, max_bytes=_MAX_HTML,
                               allowed_redirect=lambda target: _article_url(source, base, target) is not None)
