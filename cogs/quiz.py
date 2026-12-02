@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import random
 import re
@@ -18,19 +17,13 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
-import netroute
-import portraits
 import quiz
-from champions import CHAMPIONS_URL, POOL, ChampionsUnavailable
 from storage import JsonStore, async_transaction
 from utils import NEUTRAL, player_name, respond
 
 log = logging.getLogger("scrimbot.quiz")
 
-DETAILS_URL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/ru_RU/champion/{champion_id}.json"
-# В теме LoL чаще угадываем чемпиона по Data Dragon (титул, умение, кусочек портрета, история),
-# иногда — вопрос из банка про игру и киберспорт.
-CHAMPION_SHARE = 0.6
+SEND_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 
 GUESS_PREFIX = re.compile(
     r"^\s*(?:(?:мой\s+)?ответ\s*[:—–-]\s*|(?:уверен[а]?[, ]+что\s+|точно\s+|сто процентов\s+|100\s*%\s+))",
@@ -61,8 +54,9 @@ class Active:
 
 
 def with_fact(line: str, question: quiz.Question) -> str:
-    """Ответ раунда и короткий факт мелким шрифтом под ним."""
-    return f"{line}\n-# {question.explanation}" if question.explanation else line
+    """Показывает разбор и ссылку только в итоговом сообщении."""
+    title, url = question.source
+    return f"{line}\n{question.explanation}\n-# [{title}](<{url}>)"
 
 
 def in_hours(hour: int, spec: str) -> bool:
@@ -88,8 +82,6 @@ class Quiz(commands.Cog):
         self.timers: set[asyncio.Task] = set()
         self.closing = False
         self.last_manual: dict[int, float] = {}
-        self._session: aiohttp.ClientSession | None = None
-        self._catalog: tuple[str | None, dict] = (None, {})
 
     async def cog_load(self) -> None:
         self.closing = False
@@ -106,61 +98,8 @@ class Quiz(commands.Cog):
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         self.active.clear()
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-
-    # --- данные ---------------------------------------------------------------
-
-    async def _json(self, url: str):
-        if self._session is None or self._session.closed:
-            self._session = netroute.session(timeout=aiohttp.ClientTimeout(total=10))
-        async with self._session.get(url) as response:
-            response.raise_for_status()
-            return await response.json(content_type=None)
-
-    async def catalog(self) -> dict:
-        """champion.json (ru_RU) текущего патча: титулы и описания."""
-        await POOL.all()
-        version = POOL.version
-        if self._catalog[0] != version:
-            payload = await self._json(CHAMPIONS_URL.format(version=version))
-            entries = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(entries, dict):
-                raise ValueError("Некорректный каталог чемпионов")
-            self._catalog = (version, entries)
-        return self._catalog[1]
-
-    async def _champion_question(self, recent: Sequence[str]) -> quiz.Question | None:
-        catalog = await self.catalog()
-        champions = {champion.id: champion for champion in await POOL.all()}
-        candidates = {f"lol:{quiz.normalize(entry['name'])}": champion_id for champion_id, entry in catalog.items()}
-        for _ in range(min(6, len(candidates))):
-            key = quiz.least_recent(candidates, recent)
-            champion_id = candidates.pop(key)
-            entry = catalog[champion_id]
-            kind = random.choice(quiz.QUESTION_KINDS)
-            details = portrait = None
-            if kind == "spell":
-                data = await self._json(DETAILS_URL.format(version=POOL.version, champion_id=champion_id))
-                details = (data.get("data") or {}).get(champion_id)
-            elif kind == "portrait" and champion_id in champions:
-                portrait = await portraits._portrait(champions[champion_id])
-            question = quiz.build_question(kind, entry, details, portrait)
-            if question:
-                return question
-        return None
 
     async def make_question(self, topic: str = "mixed", recent: Sequence[str] = ()) -> quiz.Question:
-        if topic == "mixed":
-            topic = quiz.least_recent(quiz.TOPICS, [key.partition(":")[0] for key in recent])
-        if topic == "lol" and random.random() < CHAMPION_SHARE:
-            try:
-                async with asyncio.timeout(6):
-                    question = await self._champion_question(recent)
-                if question is not None:
-                    return question
-            except (aiohttp.ClientError, ChampionsUnavailable, OSError, KeyError, ValueError, TimeoutError) as error:
-                log.info("Data Dragon недоступен, вопрос по LoL из банка (%s)", type(error).__name__)
         return quiz.local_question(recent, topic=topic)
 
     # --- ход викторины ----------------------------------------------------------
@@ -223,13 +162,9 @@ class Quiz(commands.Cog):
             description=f"{question.text}\n-# Пиши ответ в чат — у вас {config.QUIZ_ANSWER_SECONDS} секунд!",
             color=NEUTRAL,
         )
-        kwargs = {}
-        if question.image:
-            embed.set_image(url="attachment://quiz.png")
-            kwargs["file"] = discord.File(io.BytesIO(question.image), filename="quiz.png")
         try:
-            await channel.send(embed=embed, **kwargs)
-        except discord.HTTPException:
+            await channel.send(embed=embed)
+        except SEND_ERRORS:
             log.warning("Не удалось задать вопрос викторины в #%s", channel)
             return False
         active = Active(question, time.time())
@@ -251,25 +186,31 @@ class Quiz(commands.Cog):
         return True
 
     async def _timer(self, channel, active: Active) -> None:
+        await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
+        if self.active.get(channel.id) is not active:
+            return
         try:
-            await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
-            if self.active.get(channel.id) is not active:
-                return
-            try:
-                await channel.send(f"💡 Подсказка: `{active.question.hint}`")
-            except discord.HTTPException:
-                pass
-            await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
-            if self.active.get(channel.id) is active:
-                self.active.pop(channel.id, None)
-                if active.quip_task:
-                    active.quip_task.cancel()
-                question = active.question
-                await channel.send(with_fact(random.choice(TIMEOUT_LINES).format(answer=question.answer), question),
-                                   allowed_mentions=discord.AllowedMentions.none())
-                if active.quip_considered:
-                    await self.store.save()
-                await self._quiz_meme(channel, question, None)
+            await channel.send(f"💡 Подсказка: `{active.question.hint}`")
+        except SEND_ERRORS:
+            log.warning("Не удалось подтвердить отправку подсказки в #%s", channel)
+
+        await asyncio.sleep(config.QUIZ_ANSWER_SECONDS / 2)
+        if self.active.get(channel.id) is not active:
+            return
+        self.active.pop(channel.id)
+        if active.quip_task:
+            active.quip_task.cancel()
+        question = active.question
+        try:
+            await channel.send(with_fact(random.choice(TIMEOUT_LINES).format(answer=question.answer), question),
+                               allowed_mentions=discord.AllowedMentions.none())
+        except SEND_ERRORS:
+            log.warning("Не удалось подтвердить отправку итога викторины в #%s", channel)
+            return
+        if active.quip_considered:
+            await self.store.save()
+        try:
+            await self._quiz_meme(channel, question, None)
         except discord.HTTPException:
             pass
 

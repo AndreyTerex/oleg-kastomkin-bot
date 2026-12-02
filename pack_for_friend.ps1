@@ -21,10 +21,12 @@ if (-not (Test-Path $envFile)) {
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $target | Out-Null
 
-# All bot modules: every .py in the root (except tests) and in cogs/.
+# Root modules and the packages imported by the bot.
 Get-ChildItem $root -Filter '*.py' -File | Copy-Item -Destination $target
-$cogs = New-Item -ItemType Directory -Path (Join-Path $target 'cogs')
-Get-ChildItem (Join-Path $root 'cogs') -Filter '*.py' -File | Copy-Item -Destination $cogs
+foreach ($package in 'cogs', 'quiz_cards') {
+    $packageDir = New-Item -ItemType Directory -Path (Join-Path $target $package)
+    Get-ChildItem (Join-Path $root $package) -Filter '*.py' -File | Copy-Item -Destination $packageDir
+}
 
 $files = @(
     'requirements.txt', 'Dockerfile', 'docker-compose.yml', '.dockerignore', '.gitignore', '.gitattributes',
