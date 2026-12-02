@@ -12,6 +12,29 @@ from storage import JsonStore, async_transaction
 from cogs.lobby import UndoResultView
 
 
+def test_two_mvp_awards_survive_restart_in_shared_state(database, monkeypatch, make_member):
+    import config
+    from test_mvp_cards import Match, NAMES, GUILD_ID
+
+    owner, _, directory, _, _ = database
+    monkeypatch.setattr(config, "DATA_DIR", directory)
+    monkeypatch.setattr(config, "MVP_VOTE_MINUTES", 10)
+    match = Match({uid: make_member(uid, name=name) for uid, name in NAMES.items()})
+
+    async def exercise():
+        await match.report()
+        await asyncio.gather(match.vote(11, 12), match.vote(12, 11))
+        await match.expire()
+        match.restart()
+        await asyncio.gather(match.lobby.mvp.tick(), match.lobby.mvp.tick())
+        assert len(match.channel.sent) == 2
+        assert match.awards() == {11: 1, 12: 1, 13: 0, 14: 0}
+
+    asyncio.run(exercise())
+    game = owner.snapshot()["stats.json"][str(GUILD_ID)]["games"][0]
+    assert game["mvp"] == [11, 12] and game["mvp_poll"]["delivered"]
+
+
 def test_queued_plain_save_preserves_earlier_result_transaction(database):
     owner, _, directory, _, _ = database
     wallets = Wallets(directory / 'wallet.json')

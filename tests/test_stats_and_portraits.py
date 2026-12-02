@@ -1,5 +1,7 @@
 import asyncio
 import io
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from PIL import Image
 
@@ -142,11 +144,54 @@ def test_stats_lines():
     from cogs.stats import recent_line, rival_line
     from stats import Rival
 
-    assert recent_line(True, 18.4, 100) == "🟢 `+18` · <t:100:R>"
-    assert recent_line(False, -12.0, 100) == "🔴 `−12` · <t:100:R>"
+    assert recent_line(True, 18.4, 100) == "Победа · `+18 Elo` · <t:100:R>"
+    assert recent_line(False, -12.0, 100) == "Поражение · `−12 Elo` · <t:100:R>"
+    assert recent_line(True, 0, 0) == "Победа · `+0 Elo`"
     name = lambda user_id: f"P{user_id}"
     assert "проиграл ему 2 из 3 (1:2)" in rival_line(Rival(5, 1, 2), name, True)
     assert "обыграл его 3 из 3 (3:0)" in rival_line(Rival(5, 3, 0), name, False)
+
+
+def test_stats_card_after_matches(tmp_path, make_member, monkeypatch):
+    from cogs.stats import StatsCog
+
+    cog = StatsCog.__new__(StatsCog)
+    cog.stats = Stats(tmp_path / "stats.json")
+    player = make_member(10, name="Мид")
+    player.display_avatar = SimpleNamespace(url="https://example.org/avatar.png")
+    rival = make_member(20, name="Лес")
+    guild = SimpleNamespace(id=1, get_member={10: player, 20: rival}.get)
+    interaction = SimpleNamespace(guild=guild, user=rival, response=AsyncMock())
+    monkeypatch.setattr(cog, "sweat_line", lambda *_: "Реплика Олега")
+
+    async def card():
+        await cog.show_stats.callback(cog, interaction, player)
+        return interaction.response.send_message.await_args.kwargs["embed"]
+
+    async def scenario():
+        empty = await card()
+        assert "Ещё ни одной" in empty.description and not empty.fields
+        game = await cog.stats.record_game(guild.id, [player.id], [rival.id])
+        first = await card()
+        assert first.description == "**1020 Elo**"
+        assert first.fields[0].name == "За всё время · 1 катка"
+        assert "MVP" not in first.fields[0].value
+        await cog.stats.set_mvp(guild.id, game, [player.id])
+        await cog.stats.record_game(guild.id, [rival.id], [player.id])
+        await cog.stats.record_game(guild.id, [player.id], [rival.id])
+        result = await card()
+        record = cog.stats.player(guild.id, player.id)
+        assert player.display_name in result.title
+        assert result.thumbnail.url == player.display_avatar.url
+        assert result.description == f"**{record.elo:.0f} Elo** · 1-е место на сервере"
+        summary, history, rivals = result.fields
+        assert summary.name == "За всё время · 3 катки"
+        assert summary.value == "**2** победы · **1** поражение\nДоля побед **67%** · MVP **×1**"
+        assert [line.split(" · ")[0] for line in history.value.splitlines()] == ["Победа", "Поражение", "Победа"]
+        assert rival.display_name in rivals.value
+        assert "Реплика Олега" in result.footer.text
+
+    asyncio.run(scenario())
 
 
 def test_leaderboard_ranking_and_newcomers(tmp_path):

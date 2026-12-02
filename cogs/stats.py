@@ -89,7 +89,9 @@ class DuelView(discord.ui.View):
 
 def recent_line(won: bool, delta: float, at: float) -> str:
     sign = "+" if delta >= 0 else "−"
-    return f"{'🟢' if won else '🔴'} `{sign}{abs(delta):.0f}` · <t:{int(at)}:R>"
+    result = "Победа" if won else "Поражение"
+    when = f" · <t:{int(at)}:R>" if at else ""
+    return f"{result} · `{sign}{abs(delta):.0f} Elo`{when}"
 
 
 def rival_line(rival, name, nemesis: bool) -> str:
@@ -231,20 +233,29 @@ class StatsCog(commands.Cog, name="Stats"):
     async def show_stats(self, interaction: discord.Interaction, player: discord.Member | None = None) -> None:
         member = player or interaction.user
         record = self.stats.player(interaction.guild.id, member.id)
-        embed = discord.Embed(title=f"📊 {player_name(member)}", color=NEUTRAL)
+        embed = discord.Embed(title=f"Кастомки · {player_name(member)}", color=NEUTRAL)
         if not record.games:
             embed.description = "Ещё ни одной отмеченной катки. Результат отмечает организатор кнопками в посте сбора."
         else:
-            embed.add_field(name="Каток", value=str(record.games))
-            embed.add_field(name="Победы", value=f"{record.wins} ({record.winrate:.0%})")
-            embed.add_field(name="Поражения", value=str(record.losses))
-            embed.add_field(name="Elo", value=f"{record.elo:.0f}")
+            place = self.place_of(interaction.guild.id, member.id)
+            embed.description = f"**{record.elo:.0f} Elo**"
+            if place:
+                embed.description += f" · {place}-е место на сервере"
+            summary = (
+                f"**{record.wins}** {plural(record.wins, 'победа', 'победы', 'побед')} · "
+                f"**{record.losses}** {plural(record.losses, 'поражение', 'поражения', 'поражений')}\n"
+                f"Доля побед **{record.winrate:.0%}**"
+            )
             if record.mvp:
-                embed.add_field(name="MVP", value=f"⭐ ×{record.mvp}")
+                summary += f" · MVP **×{record.mvp}**"
+            embed.add_field(
+                name=f"За всё время · {record.games} {plural(record.games, 'катка', 'катки', 'каток')}",
+                value=summary, inline=False,
+            )
             recent = self.stats.recent_games(interaction.guild.id, member.id, RECENT_GAMES)
             if recent:
                 embed.add_field(
-                    name="Последние катки (изменение Elo)",
+                    name="Последние катки",
                     value="\n".join(recent_line(won, delta, game.get("at", 0)) for game, won, delta in recent),
                     inline=False,
                 )
@@ -253,10 +264,7 @@ class StatsCog(commands.Cog, name="Stats"):
                 embed.add_field(name=rival_text[0], value=rival_text[1], inline=False)
             jab = self.sweat_line(member.id, record)
             if jab:
-                embed.description = f"**Олежка:** {jab}"
-            place = self.place_of(interaction.guild.id, member.id)
-            if place:
-                embed.set_footer(text=f"{place} место на сервере по рейтингу")
+                embed.set_footer(text=f"Олежка: {jab}")
         embed.set_thumbnail(url=member.display_avatar.url)
         await interaction.response.send_message(embed=embed)
 

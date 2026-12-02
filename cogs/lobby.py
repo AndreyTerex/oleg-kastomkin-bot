@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import config
 import modes
 import portraits
 from champions import POOL, ChampionsUnavailable
+from cogs.mvp import DELIVERY_ERRORS, MvpPolls, mvp_winners, new_poll
 from cogs.scrim import DraftView
 from stats import ELO_START, expected_score, DuplicateGameError
 from storage import JsonStore, async_transaction as transaction
@@ -831,6 +833,24 @@ class LobbyView(discord.ui.View):
         )
 
 
+def _result_details(cog, stats_cog, guild, record, side, chance_won, bet_line, extra_lines):
+    winners, losers = record["teams"][side], record["teams"][1 - side]
+    lines = [cog.score_line(record)]
+    if series_winner(record) is not None and series_winner(record, drop_last=True) is None:
+        lines.append(f"🎉 **Серия Bo{record.get('series', DEFAULT_SERIES)} за {SERIES_WINNERS[side]}!**")
+    comment = result_comment(chance_won)
+    if comment:
+        lines.append(comment)
+    if bet_line:
+        lines.append(bet_line)
+    lines += extra_lines
+    try:
+        lines += stats_cog.sweat_jabs(guild, list(winners), list(losers))
+    except Exception:
+        log.exception("Не удалось подобрать реплику про потных — результат объявляю без неё")
+    return "\n".join(lines)
+
+
 async def report_result(
     interaction: discord.Interaction, lobby_id: int, side: int, expect_round: int | None = None,
 ) -> None:
@@ -865,6 +885,9 @@ async def report_result(
 
     winners, losers = record["teams"][side], record["teams"][1 - side]
     pool_round = bet_round(record, round_no)
+    side_name = (BLUE_SIDE, RED_SIDE)[side]
+    title = f"🏆 Катка {round_no} · Победа — {side_name}"
+    poll = None
     await interaction.response.defer()
     try:
         async with transaction(cog.store, stats_cog.stats.store, stats_cog.wallets.store):
@@ -893,11 +916,20 @@ async def report_result(
             bet_line = await cog.settle_bets(interaction.guild, lobby_id, pool_round, side)
             bounty = config.BOUNTY_COINS if leader is not None and leader in losers else 0
             extra_lines = cog.settle_extras(interaction.guild, game_id, list(winners), list(losers), leader, bounty)
+            details = _result_details(cog, stats_cog, interaction.guild, record, side, chance_won, bet_line, extra_lines)
+            names = ", ".join(player_name(m) for m in cog.members_from_ids(interaction.guild, winners))
+            description = "\n".join(filter(None, (names, details)))
+            if config.MVP_VOTE_MINUTES and len(winners) + len(losers) >= 2:
+                poll = new_poll(interaction.guild, record["teams"], interaction.channel_id, title,
+                                description, config.MVP_VOTE_MINUTES)
+                stats_cog.stats.game(interaction.guild.id, game_id)["mvp_poll"] = poll
             await stats_cog.wallets.save()
     except DuplicateGameError as error:
         await interaction.followup.send(str(error), ephemeral=True)
         return
-    side_name = (BLUE_SIDE, RED_SIDE)[side]
+    if poll:
+        key = (interaction.guild.id, game_id)
+        cog.mvp.track(key, poll)
     if interaction.message is not None and interaction.message.id == lobby_id:
         lobby_message = interaction.message
         try:
@@ -915,31 +947,19 @@ async def report_result(
         except discord.HTTPException:
             log.warning("Не удалось обновить пост сбора после записи результата по скриншоту")
 
-    names = ", ".join(player_name(m) for m in cog.members_from_ids(interaction.guild, winners))
-    lines = [f"🏆 Катка {round_no}: победа — **{side_name}**! {names}", cog.score_line(record)]
-    if series_winner(record) is not None and series_winner(record, drop_last=True) is None:
-        lines.append(f"🎉 **Серия Bo{record.get('series', DEFAULT_SERIES)} за {SERIES_WINNERS[side]}!**")
-    comment = result_comment(chance_won)
-    if comment:
-        lines.append(comment)
-    if bet_line:
-        lines.append(bet_line)
-    lines += extra_lines
-    try:
-        lines += stats_cog.sweat_jabs(interaction.guild, list(winners), list(losers))
-    except Exception:
-        log.exception("Не удалось подобрать реплику про потных — результат объявляю без неё")
-    announce = await interaction.followup.send(
-        "\n".join(lines), wait=True, allowed_mentions=discord.AllowedMentions.none(),
-    )
+    if poll:
+        try:
+            announce = await cog.mvp.sync(key, channel=interaction.channel, followup=interaction.followup)
+        except DELIVERY_ERRORS as error:
+            log.warning("Карточка матча %s ожидает повторной отправки (%s)", key, type(error).__name__)
+            announce = None
+    else:
+        announce = await interaction.followup.send(
+            f"{title}\n{description}", wait=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
     undo = UndoResultView(cog, record, lobby_message, game_id, round_no, announce, pool_round)
     undo.bounty = (list(winners), bounty)
     await interaction.followup.send("Записала в статистику. Ошиблись кнопкой — отмените:", view=undo, ephemeral=True)
-    if config.MVP_VOTE_MINUTES:
-        players = cog.members_from_ids(interaction.guild, list(winners) + list(losers))
-        if len(players) >= 2:
-            view = MvpView(stats_cog.stats, interaction.guild.id, game_id, round_no, players, set(winners))
-            view.message = await interaction.followup.send(view.text(), view=view, wait=True)
 
 
 class BetView(discord.ui.View):
@@ -1182,7 +1202,7 @@ class UndoResultView(discord.ui.View):
 
     def __init__(
         self, cog: "Lobby", record: dict, lobby_message: discord.Message, game_id: int, round_no: int,
-        announce: discord.Message, pool_round: int | str | None = None,
+        announce: discord.Message | None, pool_round: int | str | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.pool_round = round_no if pool_round is None else pool_round
@@ -1201,9 +1221,20 @@ class UndoResultView(discord.ui.View):
             await respond(interaction, "Статистика временно недоступна.")
             return
         await interaction.response.defer()
+        key = (interaction.guild.id, self.game_id)
+        manager = getattr(self.cog, "mvp", None)
+        view = manager.active.get(key) if manager else None
+        async with view.lock if view else nullcontext():
+            await self._undo(interaction, button, stats_cog, key, manager)
+
+    async def _undo(self, interaction, button, stats_cog, key, manager):
+        game = stats_cog.stats.game(*key)
+        poll = (game or {}).get("mvp_poll")
         async with transaction(self.cog.store, stats_cog.stats.store, stats_cog.wallets.store):
             undone = await stats_cog.stats.undo_game(interaction.guild.id, self.game_id)
             if undone:
+                if poll:
+                    manager.remember_undo(key, poll, self.round_no)
                 wallets = stats_cog.wallets
                 wallets.unsettle_pool(interaction.guild.id, self.lobby_message.id, self.pool_round)
                 wallets.unresolve_duels(interaction.guild.id, self.game_id)
@@ -1225,108 +1256,24 @@ class UndoResultView(discord.ui.View):
         if not undone:
             await interaction.edit_original_response(content="Результат уже отменён.", view=None)
             return
+        if manager:
+            manager.forget(key)
+        if poll:
+            await manager.retract(key, self.announce)
+        elif self.announce is not None:
+            try:
+                await self.announce.edit(content=f"↩️ Результат катки {self.round_no} отменён.", embed=None, view=None)
+            except discord.HTTPException:
+                log.warning("Не удалось обновить объявление после отмены результата")
         try:
             await self.lobby_message.edit(
                 embed=self.cog.build_embed(self.lobby_message.guild, self.record), view=LobbyView(self.record)
             )
-            await self.announce.edit(content=f"~~{self.announce.content}~~\n↩️ Результат отменён.")
         except discord.HTTPException:
-            log.exception("Не удалось обновить сообщения после отмены результата")
+            log.exception("Не удалось обновить сбор после отмены результата")
         button.disabled = True
         await interaction.edit_original_response(content="Результат отменён, статистика исправлена.", view=self)
         self.stop()
-
-
-def mvp_winners(votes: dict[int, int]) -> list[int]:
-    """Кто набрал больше всех голосов (при равенстве — все лидеры)."""
-    if not votes:
-        return []
-    counts: dict[int, int] = {}
-    for candidate in votes.values():
-        counts[candidate] = counts.get(candidate, 0) + 1
-    best = max(counts.values())
-    return sorted(user_id for user_id, count in counts.items() if count == best)
-
-
-class MvpView(discord.ui.View):
-    """Голосование за MVP катки: голосуют только её участники, за себя нельзя."""
-
-    def __init__(
-        self, stats, guild_id: int, game_id: int, round_no: int, players: list[discord.Member], winners: set[int],
-    ) -> None:
-        super().__init__(timeout=config.MVP_VOTE_MINUTES * 60)
-        self.stats = stats
-        self.guild_id = guild_id
-        self.game_id = game_id
-        self.round_no = round_no
-        self.players = {member.id: member for member in players}
-        self.votes: dict[int, int] = {}
-        self.message: discord.Message | None = None
-        self.finished = False
-        self.ends = int(time.time() + config.MVP_VOTE_MINUTES * 60)
-        select = discord.ui.Select(
-            placeholder="Кто MVP этой катки?",
-            options=[
-                discord.SelectOption(
-                    label=player_name(member)[:100], value=str(member.id),
-                    emoji="🏆" if member.id in winners else "💀",
-                )
-                for member in players[:25]
-            ],
-        )
-        select.callback = self.vote
-        self.add_item(select)
-
-    def text(self) -> str:
-        line = (
-            f"⭐ **Кто MVP катки {self.round_no}?** Голосуют только игравшие, за себя нельзя. "
-            f"Итоги <t:{self.ends}:R>."
-        )
-        return line + f"\n-# Проголосовало {len(self.votes)} из {len(self.players)}"
-
-    async def vote(self, interaction: discord.Interaction) -> None:
-        voter = interaction.user.id
-        if voter not in self.players:
-            await interaction.response.send_message("Голосуют только те, кто играл эту катку.", ephemeral=True)
-            return
-        candidate = int(interaction.data["values"][0])
-        if candidate == voter:
-            await interaction.response.send_message("За себя нельзя, хитрюшка 😼", ephemeral=True)
-            return
-        changed = voter in self.votes
-        self.votes[voter] = candidate
-        if len(self.votes) >= len(self.players):
-            await interaction.response.defer()
-            await self.finish()
-            return
-        await interaction.response.edit_message(content=self.text(), view=self)
-        await interaction.followup.send(
-            ("Голос изменён" if changed else "Голос принят") + f": {player_name(self.players[candidate])}.",
-            ephemeral=True,
-        )
-
-    async def on_timeout(self) -> None:
-        await self.finish()
-
-    async def finish(self) -> None:
-        if self.finished:
-            return
-        self.finished = True
-        self.stop()
-        winners = mvp_winners(self.votes)
-        if not winners:
-            content = f"⭐ MVP катки {self.round_no}: никто не проголосовал."
-        elif not await self.stats.set_mvp(self.guild_id, self.game_id, winners):
-            content = f"⭐ Голосование за MVP катки {self.round_no} закрыто: результат катки отменили."
-        else:
-            names = ", ".join(f"**{player_name(self.players[u])}**" for u in winners if u in self.players)
-            count = sum(1 for c in self.votes.values() if c == winners[0])
-            content = f"⭐ MVP катки {self.round_no} — {names} ({count} из {len(self.votes)} голосов)!"
-        if self.message is not None:
-            try:
-                await self.message.edit(content=content, view=None)
-            except discord.HTTPException:
-                log.warning("Не удалось подвести итоги голосования за MVP")
 
 
 class ModeView(discord.ui.View):
@@ -1700,6 +1647,7 @@ class Lobby(commands.Cog):
         self.captain_history = CaptainHistory()
         # Когда какой чемпион выпадал на сервере: id сервера → {id чемпиона: время}.
         self.champion_history = JsonStore(Path(config.DATA_DIR) / "champion_history.json")
+        self.mvp: MvpPolls | None = None
         self._refresh_task: asyncio.Task | None = None
         # Сборы, где прямо сейчас идёт новая раздача: двойной клик не должен раздать дважды.
         self._rerolling: set[int] = set()
@@ -1737,11 +1685,18 @@ class Lobby(commands.Cog):
         if len(fresh) != len(data) or trimmed or dated:
             self.store.data = fresh
             await self.store.save()
+        stats_cog = self.bot.get_cog("Stats")
+        if stats_cog is not None:
+            self.mvp = MvpPolls(self.bot, stats_cog.stats)
+            self.mvp.restore()
         self.bot.add_view(LobbyView())
         log.info("Активных сборов восстановлено: %d", len(fresh))
         self._refresh_task = asyncio.create_task(self._background())
 
     async def cog_unload(self) -> None:
+        if self.mvp:
+            for key in list(self.mvp.active):
+                self.mvp.forget(key)
         if self._refresh_task is not None:
             self._refresh_task.cancel()
 
@@ -1751,6 +1706,8 @@ class Lobby(commands.Cog):
         await self._refresh_messages()
         while True:
             try:
+                if self.mvp:
+                    await self.mvp.tick()
                 await self.remind_due()
                 await self.expire_drafts()
             except Exception:
