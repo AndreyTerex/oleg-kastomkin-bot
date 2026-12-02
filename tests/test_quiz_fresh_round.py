@@ -67,7 +67,7 @@ def test_fresh_round_uses_worker_and_delivers_only_new_card_after_restart(tmp_pa
     asyncio.run(run())
 
 
-def test_requested_round_keeps_background_author_and_uses_request_budget_for_review(tmp_path, monkeypatch):
+def test_requested_round_uses_same_budget_and_priority_for_both_calls(tmp_path, monkeypatch):
     cog, _, card, _ = setup_round(tmp_path, monkeypatch)
     client = cog.bot.get_cog("Chat").client
     client.complete.return_value = SimpleNamespace(model="test", text="{}")
@@ -86,7 +86,7 @@ def test_requested_round_keeps_background_author_and_uses_request_budget_for_rev
     async def run():
         await cog.poll_fresh_request()
         await cog._refill_pass()
-        assert [c.kwargs["economy"] for c in client.complete.await_args_list] == [True, False]
+        assert [c.kwargs["economy"] for c in client.complete.await_args_list] == [True, True]
         assert all(c.kwargs["reserve_attempt"] == cog.reserve_attempt for c in client.complete.await_args_list)
         await cog.cog_unload()
 

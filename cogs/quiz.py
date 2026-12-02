@@ -348,9 +348,7 @@ class Quiz(commands.Cog):
 
         phase = "author"
         async def complete(system: str, user: str) -> str:
-            # Заказанную игроком задачу проверяем с обычным приоритетом обращения.
-            background = not (fresh and phase == "review")
-            reply = await chat.client.complete(system, user, economy=background, reserve_attempt=self.reserve_attempt)
+            reply = await chat.client.complete(system, user, economy=True, reserve_attempt=self.reserve_attempt)
             if fresh:
                 log.info("Свежая викторина %s: этап=%s модель=%s источник=%s", fresh["id"], phase,
                          reply.model, document.url)

@@ -1,11 +1,9 @@
 """Параметрическая задача о двух линиях по правилу утилизатора Factorio."""
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import logging
-import operator
 import random
 import re
 from fractions import Fraction
@@ -37,20 +35,23 @@ _AUTHOR = """Придумай один числовой вариант зада�
 из входного JSON: оба бонуса из bonuses, обе доли из shipment_percentages, scale из scales,
 а target из target. Два бонуса должны различаться. Верни только JSON с шестью полями:
 bonus_a, bonus_b, ship_a, ship_b, target, scale. Все значения, кроме target, — целые числа."""
-_SOLVER = """Независимо реши игровую задачу по условию. На каждой линии отдельно определи,
-сколько готовых деталей отгружают на склад, сколько поступает в утилизатор и сколько именно сырья
-получит противоположная линия. Проследи проходы по порядку и самостоятельно выбери множители
-на каждом шаге. В общей отгрузке учти все будущие проходы только запрошенной линии до
-исчерпания исходного сырья. Запиши свои вычисления как JSON с тремя полями:
-first_shipment — сколько деталей отгрузила запрошенная линия при первом её проходе,
-return_fraction — какая доля сырья линии A вернулась на неё после одного полного круга,
-total — полное арифметическое выражение для суммарной отгрузки запрошенной линии.
-Значения — строки, содержащие только числа, пробелы, операции + - * / и круглые скобки.
-Для точных десятичных дробей используй точку.
-Оставляй произведения и дроби невычисленными, особенно в total. Так сохраняется точность.
-Вместо переменных подставляй свои числовые выражения. Если данных недостаточно, верни {}."""
+_SOLVER = """По игровому условию независимо восстанови схему фабрики для расчёта баланса сырья.
+Верни один плоский JSON. Извлеки из текста следующие целые числа:
+initial_a, initial_b — запасы сырья на каждой линии в начале;
+new_input — дополнительное сырьё извне после начала;
+recipe_input, recipe_output — расход сырья и выпуск деталей по базовому рецепту;
+bonus_a, bonus_b — на сколько процентов вырос выпуск относительно базового при том же расходе;
+ship_a, ship_b — какой процент готовых деталей каждая линия отгружает на склад;
+return_pct — процент сырья по рецепту детали, возвращаемый при её утилизации.
+Три поля содержат название линии латиницей: a_returns_to, b_returns_to — куда направляется сырьё
+после утилизации остатков с соответствующей линии; target — чью отгрузку спрашивает игрок.
+Ещё три поля — логические значения JSON: all_leftovers_recycled — идут ли все неотгруженные детали
+в утилизатор, unlimited_passes — учитываются ли все проходы без ограничения их числа,
+use_averages — считаем ли непрерывный поток по средним значениям без округления.
+Если условие допускает разные схемы или величина не определена, верни {}."""
 _HINT = "Проследите, какая доля сырья вернётся на первую линию после прохода через обе."
 log = logging.getLogger("scrimbot.quiz")
+_LINE_NAMES = {**dict.fromkeys("AaАа", "A"), **dict.fromkeys("BbБбВв", "B")}
 
 
 def _reject(reason):
@@ -120,7 +121,7 @@ async def make_draft(document, complete) -> dict | None:
     params = await _ask("flow_draft", _AUTHOR, choices, complete)
     target = params.get("target")
     if isinstance(target, str):
-        params["target"] = {"А": "A", "Б": "B", "В": "B"}.get(target, target)
+        params["target"] = _LINE_NAMES.get(target, target)
     if not _valid(params):
         return _reject("invalid_flow_parameters")
     if (params["bonus_a"] not in choices["bonuses"] or params["bonus_b"] not in choices["bonuses"]
@@ -174,39 +175,24 @@ def _solve(document, params):
             word = "детали"
     card = quiz.Question("games", text, str(answer), _HINT, explanation, (document.title, document.url),
                          (f"{answer} {word}", f"{answer} шт."))
-    return card, first, ratio
+    return card, stock
 
 
-_OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
-
-
-def _number(expression, *, require_operation=False) -> Fraction:
-    if (not isinstance(expression, str) or not 1 <= len(expression) <= 200
-            or expression.count("(") > 16 or not re.fullmatch(r"[0-9. ()+*/-]+", expression)):
-        raise ValueError("Invalid arithmetic expression")
-    expression = expression.strip()
-    root = ast.parse(expression, mode="eval").body
-    if require_operation and not isinstance(root, ast.BinOp):
-        raise ValueError("Expected a calculation")
-
-    def value(node, depth):
-        if depth > 16:
-            raise ValueError("Expression too deep")
-        if isinstance(node, ast.Constant):
-            # AST offsets refer to this single ASCII line. Read decimal digits before binary rounding.
-            literal = expression[node.col_offset:node.end_col_offset]
-            if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", literal):
-                raise ValueError("Invalid numeric literal")
-            result = Fraction(literal)
-        elif isinstance(node, ast.BinOp) and type(node.op) in _OPERATIONS:
-            result = _OPERATIONS[type(node.op)](value(node.left, depth + 1), value(node.right, depth + 1))
-        else:
-            raise ValueError("Invalid arithmetic operation")
-        if max(result.numerator.bit_length(), result.denominator.bit_length()) > 64:
-            raise ValueError("Intermediate value too large")
-        return result
-
-    return value(root, 0)
+def _balance_total(scheme):
+    """Solve for the two lifetime production totals using material conservation on each line."""
+    recipe = Fraction(scheme["recipe_input"], scheme["recipe_output"])
+    cost_a = recipe / (1 + Fraction(scheme["bonus_a"], 100))
+    cost_b = recipe / (1 + Fraction(scheme["bonus_b"], 100))
+    shipped_a, shipped_b = Fraction(scheme["ship_a"], 100), Fraction(scheme["ship_b"], 100)
+    recycled = recipe * Fraction(scheme["return_pct"], 100)
+    back_a = (1 - shipped_a) * recycled
+    back_b = (1 - shipped_b) * recycled
+    # cost_a * made_a - back_b * made_b = initial_a, and conversely on B.
+    determinant = cost_a * cost_b - back_a * back_b
+    initial_a, initial_b = scheme["initial_a"], scheme["initial_b"]
+    if scheme["target"] == "A":
+        return shipped_a * (initial_a * cost_b + initial_b * back_b) / determinant
+    return shipped_b * (initial_b * cost_a + initial_a * back_a) / determinant
 
 
 async def review_draft(document, draft, complete) -> quiz.Question | None:
@@ -217,18 +203,21 @@ async def review_draft(document, draft, complete) -> quiz.Question | None:
         return _reject("invalid_saved_flow")
     if draft.get("source_url") != document.url or draft.get("source_sha256") != _digest(document):
         return _reject("flow_source_changed")
-    card, first, ratio = _solve(document, draft["parameters"])
-    result = await _ask("flow_review", _SOLVER, {"question": card.text}, complete)
-    if result.keys() != {"first_shipment", "return_fraction", "total"}:
-        return _reject("missing_independent_calculation")
-    try:
-        first_answer = _number(result["first_shipment"])
-        ratio_answer = _number(result["return_fraction"])
-        total_answer = _number(result["total"], require_operation=True)
-    except (ValueError, SyntaxError, ZeroDivisionError):
-        return _reject("invalid_independent_expression")
-    if (first_answer, ratio_answer) != (first, ratio):
-        return _reject("independent_first_or_return_disagrees")
-    if total_answer != int(card.answer):
+    params = draft["parameters"]
+    card, stock = _solve(document, params)
+    scheme = await _ask("flow_review", _SOLVER, {"question": card.text}, complete)
+    expected = {key: params[key] for key in ("bonus_a", "bonus_b", "ship_a", "ship_b", "target")}
+    expected.update(initial_a=stock, initial_b=0, new_input=0, recipe_input=1, recipe_output=1,
+                    return_pct=25, a_returns_to="B", b_returns_to="A", all_leftovers_recycled=True,
+                    unlimited_passes=True, use_averages=True)
+    if scheme.keys() != expected.keys():
+        return _reject("incomplete_independent_scheme")
+    for key, wanted in expected.items():
+        value = scheme[key]
+        if type(value) is str and type(wanted) is str:
+            scheme[key] = value = _LINE_NAMES.get(value, value)
+        if type(value) is not type(wanted) or value != wanted:
+            return _reject("independent_scheme_disagrees_" + key)
+    if _balance_total(scheme) != int(card.answer):
         return _reject("independent_total_disagrees")
     return card
