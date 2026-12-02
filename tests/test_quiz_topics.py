@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import discord
 import pytest
 
@@ -9,9 +10,7 @@ from cogs.quiz import Quiz
 import quiz
 
 
-def test_mixed_rounds_cover_all_topics_and_keep_working_offline(monkeypatch):
-    from cogs import quiz as game
-    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
+def test_mixed_rounds_cover_all_topics_and_keep_working_offline():
     cog = Quiz(None)
 
     async def play():
@@ -47,9 +46,8 @@ def test_single_topic_uses_whole_local_bank_before_repeats(monkeypatch):
 
 
 def test_chemical_formulas_keep_their_subscripts_and_do_not_accept_another_gas():
-    question = next(q for q in quiz.LOCAL_QUESTIONS["science"] if q.answer == "Углекислый газ")
-    assert question.accepts("CO₂") and question.accepts("CO2")
-    assert not question.accepts("CO")
+    assert quiz.is_correct("CO₂", "Углекислый газ", ("CO2",))
+    assert not quiz.is_correct("CO", "Углекислый газ", ("CO2",))
 
 
 def test_hints_do_not_include_the_answer_or_a_long_alias():
@@ -120,47 +118,66 @@ def test_failed_timeout_message_does_not_remove_the_next_round(monkeypatch):
     assert cog.active.get(42) is new
 
 
+@pytest.mark.parametrize("failed_step", ["question", "hint", "reveal"])
+@pytest.mark.parametrize("error", [aiohttp.ClientPayloadError, ConnectionResetError, TimeoutError])
+def test_transport_error_releases_round_without_resending(tmp_path, monkeypatch, failed_step, error):
+    from cogs import quiz as game
+    from storage import JsonStore
+
+    cog = Quiz(None)
+    cog.store = JsonStore(tmp_path / "quiz.json")
+    cog.store.load()
+    monkeypatch.setattr(game.config, "QUIZ_ANSWER_SECONDS", 0)
+
+    async def run():
+        finish = asyncio.Event()
+        attempts = []
+
+        async def send(text="", *, embed=None, **kwargs):
+            step = "question" if embed else "hint" if text.startswith("💡") else "reveal"
+            attempts.append(step)
+            if step == "hint":
+                await finish.wait()
+            if step == failed_step:
+                raise error("delivery unknown")
+
+        channel = SimpleNamespace(id=42, guild=SimpleNamespace(id=1), send=send)
+        try:
+            if failed_step == "question":
+                assert not await cog.ask(channel, "games")
+                assert attempts == ["question"]
+                assert cog._guild(1).get("recent", []) == []
+            else:
+                assert await cog.ask(channel, "games")
+                timer = cog.active[channel.id].task
+                finish.set()
+                await timer
+                assert attempts == ["question", "hint", "reveal"]
+            assert channel.id not in cog.active
+            channel.send = AsyncMock()
+            assert await cog.ask(channel, "games")
+        finally:
+            finish.set()
+            await cog.cog_unload()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("topic", [*quiz.TOPICS])
-def test_every_theme_uses_the_local_bank_when_champions_are_skipped(topic, monkeypatch):
-    from cogs import quiz as game
-    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
+def test_every_theme_uses_sourced_local_questions(topic):
     cog = Quiz(None)
-    question = object()
-    def select(recent, *, topic):
-        assert recent == ["lol:previous"] and topic == selected
-        return question
-    selected = topic
-    monkeypatch.setattr(quiz, "local_question", select)
-    assert asyncio.run(cog.make_question(topic, ["lol:previous"])) is question
+    q = asyncio.run(cog.make_question(topic, ["lol:previous"]))
+    assert q.topic == topic and q in quiz.LOCAL_QUESTIONS[topic]
 
 
-def test_champion_round_falls_back_to_the_bank_when_data_dragon_is_down(monkeypatch):
-    import aiohttp
-    from cogs import quiz as game
-    monkeypatch.setattr(game, "CHAMPION_SHARE", 1)
-    cog = Quiz(None)
-    monkeypatch.setattr(cog, "_champion_question", AsyncMock(side_effect=aiohttp.ClientConnectionError()))
-    question = asyncio.run(cog.make_question("lol", []))
-    assert question.topic == "lol" and question in quiz.LOCAL_QUESTIONS["lol"]
-
-
-def test_champion_round_comes_from_data_dragon(monkeypatch):
-    from cogs import quiz as game
-    monkeypatch.setattr(game, "CHAMPION_SHARE", 1)
-    cog = Quiz(None)
-    champion = quiz.build_question("title", {"name": "Ари", "id": "Ahri", "title": "Девятихвостая лиса"})
-    monkeypatch.setattr(cog, "_champion_question", AsyncMock(return_value=champion))
-    assert asyncio.run(cog.make_question("lol", [])) is champion
-    assert champion.accepts("ahri") and champion.accepts("Ари")
-
-
-def test_bank_has_medium_questions_with_facts_and_no_olympiad_puzzles():
-    assert not hasattr(quiz, "EXPERT_QUESTIONS")
+def test_bank_has_unique_sourced_cards_with_playable_aliases():
     for topic, questions in quiz.LOCAL_QUESTIONS.items():
         assert len(questions) >= 15, topic
         assert len({q.history_key for q in questions}) == len(questions)
         for q in questions:
-            assert q.explanation and q.hint and q.accepts(q.answer) and len(q.text) < 160, q.text
+            assert q.hint and q.explanation and q.source[0]
+            assert q.source[1].startswith("https://")
+            assert all(q.accepts(a) for a in (q.answer, *q.aliases)), q.answer
 
 
 def test_optional_slash_choice_and_local_alias_award_only_the_first_answer(tmp_path, monkeypatch):
@@ -178,24 +195,27 @@ def test_optional_slash_choice_and_local_alias_award_only_the_first_answer(tmp_p
     cog = Quiz(SimpleNamespace(get_cog=lambda name: stats if name == "Stats" else None))
     cog.store = JsonStore(tmp_path / "quiz.json")
     cog.store.load()
-    question = next(q for q in quiz.LOCAL_QUESTIONS["games"] if q.accepts("тетрис"))
-    monkeypatch.setattr(cog, "make_question", AsyncMock(return_value=question))
     monkeypatch.setattr(game.config, "QUIZ_COINS", 50)
     guild = SimpleNamespace(id=1)
     channel = SimpleNamespace(id=2, guild=guild, send=AsyncMock())
     message = SimpleNamespace(author=SimpleNamespace(id=3, bot=False, display_name="Игрок"), channel=channel,
-                              guild=guild, content="TETRIS!", reply=AsyncMock())
+                              guild=guild, content="", reply=AsyncMock())
     other = SimpleNamespace(author=SimpleNamespace(id=4, bot=False, display_name="Второй"), channel=channel,
-                            guild=guild, content="тетрис", reply=AsyncMock())
+                            guild=guild, content="", reply=AsyncMock())
 
     async def play():
         interaction = SimpleNamespace(channel=channel, channel_id=channel.id, response=SimpleNamespace(send_message=AsyncMock()))
         await Quiz.quiz_now.callback(cog, interaction, topic="games")
-        cog.make_question.assert_awaited_once_with("games", [])
+        question = cog.active[channel.id].question
+        assert question in quiz.LOCAL_QUESTIONS["games"]
+        message.content = (question.aliases[0] if question.aliases else question.answer).upper() + "!"
+        other.content = question.answer
         assert not await cog.ask(channel, "games")
         await asyncio.gather(cog.on_message(message), cog.on_message(other), cog.on_message(message))
 
-    asyncio.run(play())
+        return question
+
+    question = asyncio.run(play())
     wallet.load()
     assert wallet.balance(1, 3) == initial_balance + 50
     other.reply.assert_not_awaited()

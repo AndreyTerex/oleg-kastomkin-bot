@@ -15,6 +15,7 @@ class Riddle:
     text = "Сколько вершин у двух непересекающихся треугольников?"
     kind = "games"
     image = None
+    source = ("Справочник по геометрии", "https://example.org/geometry")
     history_key = "games:triangles"
     trap = "Квадрат уже записался в треугольники?"
 
@@ -48,7 +49,7 @@ def test_quip_only_for_confident_known_trap_once_and_after_optout_check(tmp_path
     async def run():
         await cog.ask(channel)
         embed = channel.send.await_args.kwargs["embed"]
-        assert q.explanation not in embed.description and q.answer not in embed.description
+        assert all(s not in embed.description for s in (q.explanation, q.answer, *q.source))
         for guess in ("пойдём в 4?", "это точно не 4", "4"):
             other = message(guess)
             await cog.on_message(other)
@@ -70,7 +71,7 @@ def test_quip_only_for_confident_known_trap_once_and_after_optout_check(tmp_path
         again.reply.assert_not_awaited()
         winner = message("Ответ: 6", 7)
         await cog.on_message(winner)
-        assert q.answer in winner.reply.await_args.args[0] and q.explanation in winner.reply.await_args.args[0]
+        assert all(s in winner.reply.await_args.args[0] for s in (q.answer, q.explanation, *q.source))
         assert cog.store.data["1"]["scores"] == {"7": 1}
         memes.maybe_quiz_meme.assert_awaited_once_with(channel, topic="games", answer=q.answer, winner_id=7)
         await cog.ask(channel)
@@ -114,20 +115,14 @@ def test_timeout_reveals_explanation_and_notifies_meme_cog(tmp_path, monkeypatch
         cog.active[channel.id] = active
         await cog._timer(channel, active)
         clue, reveal = [call.args[0] for call in channel.send.await_args_list]
-        assert q.explanation not in clue and q.answer not in clue
-        assert q.explanation in reveal and q.answer in reveal
+        assert all(s not in clue for s in (q.explanation, q.answer, *q.source))
+        assert all(s in reveal for s in (q.answer, q.explanation, *q.source))
         memes.maybe_quiz_meme.assert_awaited_once_with(channel, topic="games", answer=q.answer, winner_id=None)
     asyncio.run(run())
 
 
 def test_scheduled_question_shares_manual_selection_and_keeps_other_theme_history(tmp_path, monkeypatch):
     cog, channel, q, _, _, _ = fixture(tmp_path, monkeypatch)
-    requested = []
-    def local(recent, *, topic):
-        requested.append(topic)
-        return q
-    monkeypatch.setattr(game.quiz, "local_question", local)
-    monkeypatch.setattr(game, "CHAMPION_SHARE", 0)
     monkeypatch.setattr(cog, "make_question", game.Quiz.make_question.__get__(cog))
     monkeypatch.setattr(cog, "channel_for", lambda guild: channel)
     monkeypatch.setattr(game.config, "QUIZ_HOURS", "0-24")
@@ -137,9 +132,10 @@ def test_scheduled_question_shares_manual_selection_and_keeps_other_theme_histor
     async def run():
         await cog.loop()
         # Сыгранные темы (наука, игры) уступают ещё не сыгранным.
-        assert len(requested) == 1 and requested[0] in {"lol", "culture", "geography"}
-        assert cog.active[channel.id].question is q
-        assert cog._guild(1)["recent"] == ["science:previous", "games:old", q.history_key]
+        selected = cog.active[channel.id].question
+        assert selected.topic in {"lol", "culture", "geography"}
+        assert selected in game.quiz.LOCAL_QUESTIONS[selected.topic]
+        assert cog._guild(1)["recent"] == ["science:previous", "games:old", selected.history_key]
         await cog.cog_unload()
     asyncio.run(run())
 
