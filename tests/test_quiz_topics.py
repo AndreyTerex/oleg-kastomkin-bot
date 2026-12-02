@@ -29,7 +29,7 @@ def test_mixed_rounds_cover_all_topics_and_keep_working_offline():
     assert all(q.hint and q.explanation and q.accepts(q.answer) for q in rounds)
 
 
-def test_single_topic_uses_whole_local_bank_before_repeats(monkeypatch):
+def test_single_topic_stops_when_every_card_was_used():
     cog = Quiz(None)
 
     async def play():
@@ -39,8 +39,7 @@ def test_single_topic_uses_whole_local_bank_before_repeats(monkeypatch):
             assert q.topic == "science" and q.history_key not in history
             history.append(q.history_key)
         assert len(history) >= 4
-        oldest = await cog.make_question("science", history)
-        assert oldest.history_key == history[0]
+        assert await cog.make_question("science", history) is None
 
     asyncio.run(play())
 
@@ -146,7 +145,7 @@ def test_transport_error_releases_round_without_resending(tmp_path, monkeypatch,
             if failed_step == "question":
                 assert not await cog.ask(channel, "games")
                 assert attempts == ["question"]
-                assert cog._guild(1).get("recent", []) == []
+                assert len(cog._guild(1)["recent"]) == 1
             else:
                 assert await cog.ask(channel, "games")
                 timer = cog.active[channel.id].task

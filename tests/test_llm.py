@@ -301,6 +301,79 @@ def test_preferred_proxy_overload_retries_direct_once_within_reply_budget(monkey
         asyncio.run(run(status))
 
 
+def test_refill_limit_counts_failover_attempts_and_leaves_chat_available():
+    import llm
+
+    client = llm.LLMClient([provider("first", "a"), provider("second", "b")])
+    client._session = _FakeSession([(503, {}), _ok("ответ в чат")])
+    reservations = []
+
+    async def reserve():
+        reservations.append(True)
+        return len(reservations) == 1
+
+    async def run():
+        with pytest.raises(llm.RequestLimitReached):
+            await client.complete("s", "u", economy=True, reserve_attempt=reserve)
+        assert client._session.calls == ["a"]
+        assert len(reservations) == 2
+        assert (await client.complete("s", "u", only={"second"})).text == "ответ в чат"
+
+    asyncio.run(run())
+
+
+def test_refill_reserves_again_if_midnight_passes_before_dispatch(monkeypatch):
+    import llm
+    from datetime import datetime, timezone
+
+    before = datetime(2026, 1, 1, 23, 59, 59, tzinfo=timezone.utc)
+    after = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    current = [before]
+    monkeypatch.setattr(llm, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda tz: current[0])}))
+    client = llm.LLMClient([provider("first", "a")])
+    client._session = _FakeSession([_ok("ok"), _ok("extra")])
+    used = set()
+
+    async def once_per_day():
+        day = current[0].date()
+        if day in used:
+            return False
+        used.add(day)
+        return True
+
+    async def cross_midnight(label):
+        current[0] = after
+
+    monkeypatch.setattr(client, "count_request", cross_midnight)
+    async def run():
+        assert (await client.complete("s", "u", reserve_attempt=once_per_day)).text == "ok"
+        with pytest.raises(llm.RequestLimitReached):
+            await client.complete("s", "u", reserve_attempt=once_per_day)
+        assert client._session.calls == ["a"]
+
+    asyncio.run(run())
+
+
+def test_slow_budget_storage_does_not_mark_a_healthy_model_as_stalled(monkeypatch):
+    import llm
+
+    monkeypatch.setattr(llm.config, "LLM_PROVIDER_TIMEOUT", 0.02)
+    client = llm.LLMClient([provider("first", "a")])
+    client._session = _FakeSession([_ok("ok")] * 3)
+
+    async def slow_reserve():
+        await asyncio.sleep(0.06)
+        return True
+
+    async def run():
+        for _ in range(2):
+            assert (await client.complete("s", "u", reserve_attempt=slow_reserve)).text == "ok"
+        assert (await client.complete("s", "u")).text == "ok"
+        assert client._session.calls == ["a"] * 3
+
+    asyncio.run(run())
+
+
 def test_overload_tries_an_independent_provider_before_siblings_or_backoff(monkeypatch):
     import llm
 

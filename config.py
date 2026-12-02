@@ -286,6 +286,7 @@ QUIZ_HOURS: str = os.getenv("QUIZ_HOURS", "12-24").strip() or "12-24"
 QUIZ_ANSWER_SECONDS: int = max(20, _env_int("QUIZ_ANSWER_SECONDS", 180))
 QUIZ_COINS: int = max(0, _env_int("QUIZ_COINS", 50))
 QUIZ_ACTIVE_MINUTES: int = max(5, _env_int("QUIZ_ACTIVE_MINUTES", 120))
+QUIZ_REFILL_DAILY_LIMIT: int = max(0, _env_int("QUIZ_REFILL_DAILY_LIMIT", 12))
 # Патчноуты после обновлений бота: 1 — писать в канал объявлений, 0 — нет.
 PATCH_NOTES: bool = os.getenv("PATCH_NOTES", "1").strip().lower() not in ("0", "false", "no", "off")
 # Fearless-драфт: чемпионы прошлых каток серии не выпадают и недоступны никому. 0 — выключить.

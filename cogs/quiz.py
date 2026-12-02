@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypeVar
 
 import aiohttp
 import discord
@@ -17,11 +19,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
+import netroute
 import quiz
+import quiz_refill
+import quiz_sources
 from storage import JsonStore, async_transaction
 from utils import NEUTRAL, player_name, respond
 
 log = logging.getLogger("scrimbot.quiz")
+T = TypeVar("T")
 
 SEND_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 
@@ -38,6 +44,10 @@ CORRECT_LINES = (
 )
 # /quiz не чаще раза в столько секунд на канал — иначе коины фармятся вопросами подряд.
 MANUAL_COOLDOWN = 2 * 60
+REFILL_LOW_STOCK = 5
+REFILL_ACTIVE_SECONDS = 7 * 86400
+REFILL_DRAFT_LIFETIME = 7 * 86400
+REFILL_RETRY_SECONDS = 15 * 60
 TIMEOUT_LINES = (
     "Никто не угадал (｡•́︿•̀｡) Ответ — **{answer}**!",
     "Время вышло~ Правильный ответ — **{answer}**.",
@@ -77,8 +87,9 @@ class Quiz(commands.Cog):
         self.store = JsonStore(Path(config.DATA_DIR) / "quiz.json")
         self.active: dict[int, Active] = {}
         self.activity: dict[int, float] = {}
-        self.asking: dict[int, asyncio.Task[bool]] = {}
-        self.pending_cards: dict[int, tuple[int, str]] = {}
+        self.asking: dict[int, asyncio.Task[bool | None]] = {}
+        self.selection_lock = asyncio.Lock()
+        self.last_request: dict[int, float] = {}
         self.timers: set[asyncio.Task] = set()
         self.closing = False
         self.last_manual: dict[int, float] = {}
@@ -88,19 +99,175 @@ class Quiz(commands.Cog):
         self.store.load()
         if config.QUIZ_MINUTES:
             self.loop.start()
+        if config.QUIZ_REFILL_DAILY_LIMIT:
+            self.refill_loop.start()
 
     async def cog_unload(self) -> None:
         self.closing = True
         pending = {*self.asking.values(), *self.timers}
         if loop_task := self.loop.get_task():
             pending.add(loop_task)
+        if refill_task := self.refill_loop.get_task():
+            pending.add(refill_task)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         self.active.clear()
 
-    async def make_question(self, topic: str = "mixed", recent: Sequence[str] = ()) -> quiz.Question:
-        return quiz.local_question(recent, topic=topic)
+    def _extra_cards(self) -> list[quiz.Question]:
+        return [quiz.Question.from_record(record) for record in self.store.data.get("_refill", {}).get("cards", [])]
+
+    async def make_question(self, topic: str = "mixed", recent: Sequence[str] = ()) -> quiz.Question | None:
+        return quiz.local_question(recent, topic=topic, extra=self._extra_cards())
+
+    def _catalog(self) -> list[quiz.Question]:
+        return [q for cards in quiz.LOCAL_QUESTIONS.values() for q in cards] + self._extra_cards()
+
+    def _budget(self) -> tuple[str, int]:
+        today = datetime.now(timezone.utc).date().isoformat()
+        budget = self.store.data.get("_refill", {}).get("budget", {})
+        return today, budget["used"] if budget.get("day") == today else 0
+
+    async def _commit(self, change: Callable[[], T]) -> T:
+        # Отмена таймаутом модели/выгрузкой Cog не должна прерывать SQL commit:
+        # для общей базы прерванная запись означает потерю права записывать.
+        async def write() -> T:
+            async with async_transaction(self.store):
+                return change()
+
+        task = asyncio.create_task(write())
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        result = task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
+    async def reserve_attempt(self) -> bool:
+        if self._budget()[1] >= config.QUIZ_REFILL_DAILY_LIMIT:
+            return False
+        # LLMClient вызывает эту функцию перед каждым HTTP-запросом, в том числе повторным.
+        def reserve() -> bool:
+            day, used = self._budget()
+            if used >= config.QUIZ_REFILL_DAILY_LIMIT:
+                return False
+            self.store.data.setdefault("_refill", {})["budget"] = {"day": day, "used": used + 1}
+            return True
+
+        return await self._commit(reserve)
+
+    def _refill_topic(self, catalog: list[quiz.Question]) -> str | None:
+        keys = {topic: set() for topic in quiz.TOPICS}
+        for card in catalog:
+            keys[card.topic].add(card.history_key)
+        needed = set()
+        cutoff = time.time() - REFILL_ACTIVE_SECONDS
+        for guild in self.bot.guilds:
+            data = self.store.data.get(str(guild.id), {})
+            if max(self.last_request.get(guild.id, 0), data.get("last_at", 0)) < cutoff:
+                continue
+            used = set(data.get("recent", []))
+            needed.update(topic for topic, ids in keys.items() if len(ids - used) <= REFILL_LOW_STOCK)
+
+        order = list(quiz.TOPICS)
+        previous = self.store.data.get("_refill", {}).get("last_topic")
+        if previous in order:
+            start = order.index(previous) + 1
+            order = order[start:] + order[:start]
+        pending = self.store.data.get("_refill", {}).get("pending", {})
+        now = time.time()
+        ready = {topic for topic, draft in pending.items() if draft.get("retry_at", 0) <= now}
+        for topic in order:
+            if topic in needed and topic in ready and not pending[topic].get("retry_at"):
+                return topic
+        return next((topic for topic in order if topic in needed and (topic not in pending or topic in ready)), None)
+
+    @tasks.loop(minutes=5)
+    async def refill_loop(self) -> None:
+        try:
+            await self._refill_once()
+        except Exception as error:
+            # Весь проход, в том числе чтение и запись, будет повторён на следующем тике.
+            log.warning("Пополнение викторины отложено: %s", type(error).__name__)
+
+    async def _refill_once(self) -> None:
+        chat = self.bot.get_cog("Chat")
+        if chat is None or not chat.client.enabled or self._budget()[1] >= config.QUIZ_REFILL_DAILY_LIMIT:
+            return
+        catalog = self._catalog()
+        topic = self._refill_topic(catalog)
+        if topic is None:
+            return
+        def mark_turn() -> None:
+            state = self.store.data.setdefault("_refill", {})
+            state["last_topic"] = topic
+            pending = state.get("pending", {}).get(topic)
+            if pending:
+                # После временной ошибки даём очередь другим темам.
+                pending["retry_at"] = time.time() + REFILL_RETRY_SECONDS
+
+        await self._commit(mark_turn)
+        state = self.store.data["_refill"]
+
+        async def complete(system: str, user: str) -> str:
+            reply = await chat.client.complete(system, user, economy=True, reserve_attempt=self.reserve_attempt)
+            return reply.text
+
+        seen_urls = {card.source[1] for card in catalog}
+        pending = state.get("pending", {}).get(topic)
+        document = None
+        candidate = None
+        if pending:
+            next_cursor = pending["next_cursor"]
+            if time.time() - pending["created_at"] < REFILL_DRAFT_LIFETIME and pending["url"] not in seen_urls:
+                async with netroute.session() as session:
+                    try:
+                        document = await quiz_sources.read_document(session, topic, pending["url"])
+                    except quiz_sources.PageGone:
+                        pass  # Издатель удалил статью. Освобождаем место для следующей.
+                    else:
+                        if document is None:
+                            return
+                        digest = hashlib.sha256(document.text.encode()).hexdigest()
+                        if document.url != pending["url"] or digest != pending["digest"]:
+                            document = None
+        else:
+            cursor = state.get("cursors", {}).get(topic)
+            async with netroute.session() as session:
+                document, next_cursor = await quiz_sources.next_document(session, topic, cursor, seen_urls)
+            if document is not None and document.url not in seen_urls:
+                draft = await quiz_refill.make_draft(topic, document, catalog, complete)
+                if draft:
+                    pending = {"url": document.url, "digest": hashlib.sha256(document.text.encode()).hexdigest(),
+                               "draft": draft, "next_cursor": next_cursor, "created_at": time.time()}
+                    await self._commit(lambda: state.setdefault("pending", {}).update({topic: pending}))
+                    if self._budget()[1] >= config.QUIZ_REFILL_DAILY_LIMIT:
+                        return
+        if document is not None and pending:
+            candidate = await quiz_refill.review_draft(topic, document, pending["draft"], self._catalog(), complete)
+
+        def save_result() -> bool:
+            # Только завершённая обработка статьи передвигает курсор.
+            state.setdefault("cursors", {})[topic] = next_cursor
+            state.get("pending", {}).pop(topic, None)
+            if candidate is not None and candidate.topic == topic and candidate.source[1] == document.url:
+                current = self._catalog()
+                if (all(card.source[1] != candidate.source[1] for card in current)
+                        and not quiz_refill.is_duplicate(candidate, current)):
+                    state.setdefault("cards", []).append(asdict(candidate))
+                    return True
+            return False
+
+        if await self._commit(save_result):
+            log.info("В каталог викторины добавлена карточка по теме %s", topic)
+
+    @refill_loop.before_loop
+    async def _before_refill(self) -> None:
+        await self.bot.wait_until_ready()
 
     # --- ход викторины ----------------------------------------------------------
 
@@ -139,7 +306,7 @@ class Quiz(commands.Cog):
     async def _before_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def ask(self, channel, topic: str = "mixed") -> bool:
+    async def ask(self, channel, topic: str = "mixed") -> bool | None:
         # Отправка сообщения в Discord может не завершиться до второго /quiz.
         if self.closing or channel.id in self.asking or channel.id in self.active:
             return False
@@ -149,22 +316,39 @@ class Quiz(commands.Cog):
             return await task
         finally:
             self.asking.pop(channel.id, None)
-            self.pending_cards.pop(channel.id, None)
 
-    async def _ask(self, channel, topic: str) -> bool:
-        guild = self._guild(channel.guild.id)
-        history = list(guild.get("recent", []))
-        history.extend(key for guild_id, key in self.pending_cards.values() if guild_id == channel.guild.id)
-        question = await self.make_question(topic, history)
-        self.pending_cards[channel.id] = (channel.guild.id, question.history_key)
+    async def _ask(self, channel, topic: str) -> bool | None:
+        self.last_request[channel.guild.id] = time.time()
+        async with self.selection_lock:
+            guild = self._guild(channel.guild.id)
+            history = dict.fromkeys(guild.get("recent", []))
+            question = await self.make_question(topic, list(history))
+            if question is None or question.history_key in history:
+                return None
+            # Discord может принять сообщение до обрыва соединения. Сначала фиксируем выдачу.
+            def reserve() -> None:
+                guild["recent"] = [*history, question.history_key]
+            await self._commit(reserve)
         embed = discord.Embed(
             title=f"🧠 Викторина · {quiz.TOPICS[question.topic]}",
             description=f"{question.text}\n-# Пиши ответ в чат — у вас {config.QUIZ_ANSWER_SECONDS} секунд!",
             color=NEUTRAL,
         )
+        # Отказ в доступе не должен сдвигать расписание. Для успешной/неясной
+        # отправки обновляем время монотонно даже при ответах каналов вразнобой.
+        attempted_at = time.time()
+        def record_attempt() -> None:
+            guild["last_at"] = max(attempted_at, guild.get("last_at", 0))
+
         try:
             await channel.send(embed=embed)
+        except (discord.Forbidden, discord.NotFound):
+            async with self.selection_lock:
+                await self._commit(lambda: guild["recent"].remove(question.history_key))
+            log.warning("Discord отклонил вопрос викторины в #%s", channel)
+            return False
         except SEND_ERRORS:
+            await self._commit(record_attempt)
             log.warning("Не удалось задать вопрос викторины в #%s", channel)
             return False
         active = Active(question, time.time())
@@ -172,16 +356,7 @@ class Quiz(commands.Cog):
         active.task = asyncio.create_task(self._timer(channel, active))
         self.timers.add(active.task)
         active.task.add_done_callback(self.timers.discard)
-        guild["last_at"] = active.started
-        # Перемещаем сыгранную карту в конец. Долгая серия по одной теме
-        # не вытесняет историю остальных, а старые повторы из quiz.json схлопываются.
-        recent = dict.fromkeys(guild.get("recent", []))
-        recent.pop(question.history_key, None)
-        recent[question.history_key] = None
-        capacity = max(quiz.HISTORY_LIMIT, sum(map(len, quiz.LOCAL_QUESTIONS.values())))
-        guild["recent"] = list(recent)[-capacity:]
-        self.pending_cards.pop(channel.id)
-        await self.store.save()
+        await self._commit(record_attempt)
         log.info("Викторина в #%s: тема %s", channel, question.topic)
         return True
 
@@ -315,7 +490,10 @@ class Quiz(commands.Cog):
         finally:
             if not sent and self.last_manual.get(channel_id) == reserved_at:
                 self.last_manual.pop(channel_id, None)
-        if not sent:
+        if sent is None:
+            label = f"по теме «{quiz.TOPICS[topic]}»" if topic in quiz.TOPICS else "по всем темам"
+            await interaction.followup.send(f"На этом сервере закончились новые вопросы {label}.", ephemeral=True)
+        elif not sent:
             await interaction.followup.send(
                 "Не получилось задать вопрос. Проверьте, могу ли я писать в этот канал.",
                 ephemeral=True,
