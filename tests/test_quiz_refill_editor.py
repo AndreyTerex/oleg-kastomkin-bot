@@ -52,7 +52,9 @@ def test_review_receives_full_source_and_returns_a_playable_card():
                                  DRAFT["explanation"], (DOC.title, DOC.url), tuple(DRAFT["aliases"]))
     assert card.accepts(PASS["independent_answer"])
     assert len(calls) == 2 and calls[0][0] != calls[1][0]
-    assert calls[0][1]["document"]["text"] == calls[1][1]["document"]["text"] == DOC.text
+    passages = calls[0][1]["document"]["passages"]
+    assert passages == calls[1][1]["document"]["passages"]
+    assert " ".join(passages.values()) == DOC.text
     assert calls[1][1]["puzzle"] == {k: DRAFT[k] for k in ("question", "hint", "premises")}
     assert DRAFT["answer"] not in json.dumps(calls[1][1], ensure_ascii=False)
 
@@ -323,3 +325,164 @@ def test_model_transport_failure_reaches_the_worker_for_retry():
 
     with pytest.raises(TimeoutError):
         asyncio.run(make_draft("culture", DOC, (), offline))
+
+
+@pytest.mark.parametrize(("draft", "verdict", "stage", "reason"), [
+    ({}, PASS, "draft", "model_declined"),
+    ("private marker not JSON", PASS, "draft", "invalid_json"),
+    ({**DRAFT, "quote": "private marker entirely invented"}, PASS, "draft", "evidence_not_found"),
+    (DRAFT, {**PASS, "challenging": False}, "review", "veto_challenging"),
+    (DRAFT, {**PASS, "independent_answer": "Увеличитель", "aliases": []}, "review", "answers_disagree"),
+])
+def test_rejections_log_only_stage_and_fixed_reason(caplog, draft, verdict, stage, reason):
+    with caplog.at_level("INFO", logger="scrimbot.quiz"):
+        assert run_editor(draft=draft, verdict=verdict)[0] is None
+    assert f"stage={stage} reason={reason}" in caplog.text
+    assert "private marker" not in caplog.text and DOC.url not in caplog.text and DRAFT["question"] not in caplog.text
+
+
+def test_numbered_evidence_is_resolved_from_the_exact_article_for_both_phases():
+    from quiz_refill import make_draft, review_draft
+
+    calls = []
+    async def complete(system, prompt):
+        data = json.loads(prompt)
+        passages = data["document"]["passages"]
+        response = dict(PASS if calls else DRAFT)
+        response["evidence_id"] = int(next(i for i, passage in passages.items() if passage == QUOTE))
+        del response["quote"]
+        calls.append(data)
+        return json.dumps(response, ensure_ascii=False)
+
+    async def run():
+        proposal = await make_draft("culture", DOC, (), complete)
+        assert proposal["quote"] == QUOTE and "evidence_id" not in proposal
+        assert await review_draft("culture", DOC, proposal, (), complete)
+    asyncio.run(run())
+    assert len(calls) == 2 and "quote" not in calls[1]["puzzle"]
+
+
+@pytest.mark.parametrize("bad_index", [False, 0, -1, 2000, "2", 1.5])
+def test_invalid_evidence_pointer_cannot_create_a_card(bad_index):
+    draft = {k: v for k, v in DRAFT.items() if k != "quote"}
+    assert run_editor(draft={**draft, "evidence_id": bad_index})[0] is None
+
+
+def test_realistic_28_word_verbatim_evidence_is_valid_but_an_invented_word_is_not():
+    quote = " ".join(["The photograph was made by placing the negative directly onto the paper."] +
+                     ["The final print is therefore precisely as large as the original negative placed on the paper."])
+    assert len(quote.split()) == 28
+    doc = SimpleNamespace(**{**vars(DOC), "text": DOC.text + " " + quote})
+    card, _ = run_editor(document=doc, verdict={**PASS, "quote": quote})
+    assert card and quote not in card.explanation
+    card, _ = run_editor(document=doc, verdict={**PASS, "quote": quote.replace("directly", "loosely")})
+    assert card is None
+
+
+YIELD_PREMISES = ["В условном цехе каждый второй из поступивших корпусов отправляют на разбор.",
+                  "Из разобранных корпусов каждый пятый возвращают на конвейер целым."]
+YIELD_QUESTION = "Какой процент от всей исходной партии вернётся на конвейер целым?"
+YIELD_CHECKS = ["До разборки доходит только половина исходной партии.",
+                "Возвращаемая доля применяется только к отобранной половине, поэтому доли перемножаются."]
+YIELD_QUOTE = "Every second unit goes to disassembly, where one in five units is returned intact."
+YIELD_DOC = SimpleNamespace(title="Production example", url="https://example.org/yield", text=YIELD_QUOTE)
+YIELD_DRAFT = {**DRAFT, "question": YIELD_QUESTION, "premises": YIELD_PREMISES, "answer": "10 процентов",
+               "hint": "Проследите, к какой группе применяют каждую долю.", "aliases": [],
+               "quote": YIELD_QUOTE, "explanation": " ".join(YIELD_CHECKS)}
+YIELD_PASS = {**PASS, "independent_answer": "10%", "aliases": [], "quote": YIELD_QUOTE,
+              "premise_checks": YIELD_CHECKS, "explanation": " ".join(YIELD_CHECKS)}
+
+
+def test_source_percentage_with_no_quantities_in_puzzle_is_a_guess(caplog):
+    powerless = ["Материалы повторно проходят через производственный цикл.",
+                 "Доля возврата ограничена, иначе возникнет положительная обратная связь."]
+    with caplog.at_level("INFO", logger="scrimbot.quiz"):
+        card, calls = run_editor(draft={**YIELD_DRAFT, "premises": powerless, "answer": "25%"},
+                                 document=YIELD_DOC)
+    assert card is None and len(calls) == 1
+    assert "reason=missing_numeric_inputs" in caplog.text
+
+
+@pytest.mark.parametrize("answer", ["25 процентов", "четверть"])
+def test_ordinary_words_that_start_like_a_number_are_not_inputs(answer, caplog):
+    powerless = ["После переработки на корпусе остаётся заметное тёмное пятно.",
+                 "Сотрудник цеха отслеживает движение материала по конвейеру."]
+    with caplog.at_level("INFO", logger="scrimbot.quiz"):
+        card, calls = run_editor(draft={**YIELD_DRAFT, "premises": powerless, "answer": answer}, document=YIELD_DOC)
+    assert card is None and len(calls) == 1
+    assert "reason=missing_numeric_inputs" in caplog.text
+
+
+def test_two_fractions_written_in_words_make_a_calculable_puzzle():
+    card, _ = run_editor(draft=YIELD_DRAFT, verdict=YIELD_PASS, document=YIELD_DOC)
+    assert card and card.accepts("10%") and card.accepts("10 процентов")
+    assert not card.accepts("10 п. п.") and not card.accepts("10")
+
+
+def test_percent_and_percentage_points_never_match_through_an_alias():
+    misleading = {**YIELD_DRAFT, "aliases": ["10 процентных пунктов", "10"]}
+    verdict = {**YIELD_PASS, "independent_answer": "10 процентных пунктов", "aliases": ["10%", "10"]}
+    assert run_editor(draft=misleading, verdict=verdict, document=YIELD_DOC)[0] is None
+    safe, _ = run_editor(draft=misleading, verdict={**YIELD_PASS, "aliases": ["10 процентных пунктов", "10"]},
+                         document=YIELD_DOC)
+    assert safe and safe.accepts("10%") and not safe.accepts("10 процентных пунктов") and not safe.accepts("10")
+
+
+def test_number_in_technology_name_is_not_a_quantitative_answer():
+    tech = {**DRAFT, "answer": "3D-печать", "aliases": []}
+    card, _ = run_editor(draft=tech, verdict={**PASS, "independent_answer": "3D-печать", "aliases": []})
+    assert card
+
+
+@pytest.mark.parametrize(("author", "solver"), [
+    ("10 секунд", "20 секунд"), ("10 секунд", "10 минут"), ("четверть", "половина"),
+    ("10кг", "20кг"), ("десять секунд", "двадцать секунд"), ("10 мВт", "10 МВт"),
+])
+def test_secondary_alias_cannot_override_a_conflicting_quantity(author, solver, caplog):
+    with caplog.at_level("INFO", logger="scrimbot.quiz"):
+        card, calls = run_editor(draft={**YIELD_DRAFT, "answer": author},
+                                 verdict={**YIELD_PASS, "independent_answer": solver, "aliases": [author]},
+                                 document=YIELD_DOC)
+    assert card is None and len(calls) == 2
+    assert "reason=numeric_value_or_unit_disagrees" in caplog.text
+
+
+def test_named_fraction_and_percent_are_independent_equivalent_solutions():
+    card, _ = run_editor(draft={**YIELD_DRAFT, "answer": "25 процентов"},
+                         verdict={**YIELD_PASS, "independent_answer": "четверть"}, document=YIELD_DOC)
+    assert card and card.accepts("четверть") and card.accepts("25 процентов")
+
+
+def test_common_attached_unit_can_also_be_written_separately():
+    card, _ = run_editor(draft={**YIELD_DRAFT, "answer": "10кг"},
+                         verdict={**YIELD_PASS, "independent_answer": "10 кг"}, document=YIELD_DOC)
+    assert card and card.accepts("10кг") and card.accepts("10 кг")
+
+
+@pytest.mark.parametrize(("large", "small"), [("10 МВт", "10 мВт"), ("10MW", "10mW")])
+def test_playable_card_requires_the_case_of_the_si_prefix(large, small):
+    card, _ = run_editor(draft={**YIELD_DRAFT, "answer": large},
+                         verdict={**YIELD_PASS, "independent_answer": large}, document=YIELD_DOC)
+    assert card and card.accepts(large) and not card.accepts(small)
+
+
+@pytest.mark.parametrize(("answer", "hint"), [
+    ("10 процентов", "Проверьте, почему на выходе осталось ровно 10%."),
+    ("четверть", "Проверьте, почему на выходе осталось ровно 25 процентов."),
+    ("25%", "Подумайте, почему осталась лишь четверть исходной партии."),
+])
+def test_equivalent_quantity_leaks_before_calling_the_solver(answer, hint, caplog):
+    with caplog.at_level("INFO", logger="scrimbot.quiz"):
+        card, calls = run_editor(draft={**YIELD_DRAFT, "answer": answer, "hint": hint}, document=YIELD_DOC)
+    assert card is None and len(calls) == 1
+    assert "reason=answer_leak" in caplog.text
+
+
+@pytest.mark.parametrize(("answer", "other"), [
+    ("10%", "10 процентных пунктов"), ("10 процентных пунктов", "10%"),
+    ("10 процентов", "110%"), ("10 секунд", "110 секунд"),
+])
+def test_hint_with_another_quantity_does_not_reveal_the_solution(answer, other):
+    card, _ = run_editor(draft={**YIELD_DRAFT, "answer": answer, "hint": f"Сравните этот результат с {other}."},
+                         verdict={**YIELD_PASS, "independent_answer": answer}, document=YIELD_DOC)
+    assert card

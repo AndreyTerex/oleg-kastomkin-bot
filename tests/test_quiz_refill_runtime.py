@@ -141,9 +141,9 @@ def test_refill_considers_all_active_guilds_and_rotates_after_failed_generation(
     monkeypatch.setattr(game.quiz_refill, "review_draft", review)
 
     async def run():
-        await cog.refill_loop()
-        await cog.refill_loop()
-        await cog.refill_loop()
+        await cog._refill_pass()
+        await cog._refill_pass()
+        await cog._refill_pass()
         assert docs == [("science", None), ("games", None), ("science", None)]
         state = cog.store.data["_refill"]
         assert state["cursors"] == {"games": "next-games"}
@@ -203,7 +203,7 @@ def test_source_http_is_skipped_when_generation_cannot_run(tmp_path, monkeypatch
     async def run():
         if reason == "budget":
             assert await cog.reserve_attempt()
-        await cog.refill_loop()
+        await cog._refill_pass()
         source.assert_not_awaited()
 
     asyncio.run(run())
@@ -231,7 +231,7 @@ def test_generation_cannot_insert_duplicate_committed_while_editor_was_running(t
 
     monkeypatch.setattr(game.quiz_refill, "make_draft", AsyncMock(return_value={"answer": "Другой ответ"}))
     monkeypatch.setattr(game.quiz_refill, "review_draft", review)
-    asyncio.run(cog.refill_loop())
+    asyncio.run(cog._refill_pass())
     assert [q.answer for q in cog._extra_cards()] == ["Сосед"]
     client.complete.assert_awaited_once_with("system", "prompt", economy=True, reserve_attempt=cog.reserve_attempt)
 
@@ -259,7 +259,7 @@ def test_cancelling_caller_during_shared_commit_does_not_invalidate_backend(tmp_
         backend = SimpleNamespace(handles=lambda path: True, _check_stopped=lambda: None,
                                   invalidate=lambda: invalidations.append(1), arun=arun)
         monkeypatch.setattr(storage, "_SHARED", backend)
-        task = asyncio.create_task(cog.reserve_attempt() if operation == "budget" else cog.refill_loop())
+        task = asyncio.create_task(cog.reserve_attempt() if operation == "budget" else cog._refill_pass())
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
         await asyncio.sleep(0)
@@ -293,9 +293,9 @@ def test_failed_cursor_write_leaves_worker_available_for_a_later_pass(tmp_path, 
     monkeypatch.setattr(game.quiz_sources, "next_document", source)
 
     async def run():
-        await cog.refill_loop()
+        await cog._refill_pass()
         source.assert_not_awaited()
-        await cog.refill_loop()
+        await cog._refill_pass()
         assert cog.store.data["_refill"]["cursors"]["games"] == "next"
 
     asyncio.run(run())
@@ -382,7 +382,7 @@ def test_one_request_per_day_reviews_saved_draft_after_restart(tmp_path, monkeyp
     monkeypatch.setattr(game.quiz_sources, "read_document", read)
 
     async def run():
-        await cog.refill_loop()
+        await cog._refill_pass()
         assert phases == ["draft"]
         restored, _ = fixture(tmp_path)
         state = restored.store.data["_refill"]
@@ -390,14 +390,14 @@ def test_one_request_per_day_reviews_saved_draft_after_restart(tmp_path, monkeyp
         assert DOC.text not in restored.store.path.read_text(encoding="utf-8")
         assert not state.get("cards")
         restored.bot.get_cog = lambda name: chat
-        await restored.refill_loop()
+        await restored._refill_pass()
         read.assert_not_awaited()
         clock[0] += timedelta(days=1)
         if resume == "changed":
             read.return_value = SimpleNamespace(**{**vars(DOC), "text": DOC.text + " Revised."})
         elif resume == "temporarily_unavailable":
             read.return_value = None
-            await restored.refill_loop()
+            await restored._refill_pass()
             assert phases == ["draft"] and state["pending"]["culture"]["draft"] == DRAFT
             state["pending"]["culture"]["retry_at"] = 0
             read.return_value = DOC
@@ -405,13 +405,13 @@ def test_one_request_per_day_reviews_saved_draft_after_restart(tmp_path, monkeyp
             state["pending"]["culture"]["created_at"] = 0
         elif resume == "gone":
             read.side_effect = game.quiz_sources.PageGone()
-        await restored.refill_loop()
+        await restored._refill_pass()
         if resume == "review_unavailable":
             assert phases == ["draft", "review"] and state["pending"]["culture"]["draft"] == DRAFT
             assert not state.get("cards")
             clock[0] += timedelta(days=1)
             state["pending"]["culture"]["retry_at"] = 0
-            await restored.refill_loop()
+            await restored._refill_pass()
         if resume in ("changed", "expired", "gone"):
             assert phases == ["draft"]
             assert not state.get("cards")
