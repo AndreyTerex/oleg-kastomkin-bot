@@ -128,7 +128,7 @@ def test_scheduled_question_shares_manual_selection_and_keeps_other_theme_histor
     monkeypatch.setattr(game.config, "QUIZ_HOURS", "0-24")
     cog.bot.guilds = [channel.guild]
     cog.activity[channel.id] = time.time()
-    cog._guild(1)["recent"] = ["science:previous"] + ["games:old"] * game.quiz.HISTORY_LIMIT
+    cog._guild(1)["recent"] = ["science:previous"] + ["games:old"] * 100
     async def run():
         await cog.loop()
         # Сыгранные темы (наука, игры) уступают ещё не сыгранным.

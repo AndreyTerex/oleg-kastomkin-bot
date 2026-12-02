@@ -13,7 +13,7 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Awaitable, Callable
 
 import aiohttp
 
@@ -187,6 +187,13 @@ class Reply:
     text: str
     model: str
     tokens: int
+
+
+ReserveAttempt = Callable[[], Awaitable[bool]]
+
+
+class RequestLimitReached(Exception):
+    """Локальный лимит вызывающей функции исчерпан."""
 
 
 class LLMUnavailable(Exception):
@@ -557,21 +564,25 @@ class LLMClient:
         self, system: str, user: str | list, *, temperature: float = 1.0,
         validate: Callable[[str], bool] | None = None, economy: bool = False,
         only: set[str] | None = None, priority: int | None = None,
+        reserve_attempt: ReserveAttempt | None = None,
     ) -> Reply:
         """Общий срок включает VPN, переключение моделей, повторы и переспрос после брака.
 
         priority — DIRECT, REQUEST или AMBIENT (см. budget_allows); по умолчанию REQUEST, при economy=True — AMBIENT.
+        reserve_attempt выделяет одну попытку перед обращением к любому провайдеру, включая повторы.
         """
         if priority is None:
             priority = AMBIENT if economy else REQUEST
         try:
             reply = await asyncio.wait_for(
                 self._complete(system, user, temperature=temperature, validate=validate, only=only,
-                               priority=priority),
+                               priority=priority, reserve_attempt=reserve_attempt),
                 timeout=config.LLM_REPLY_TIMEOUT,
             )
         except asyncio.TimeoutError as error:
-            health.llm_failure("истекло время ожидания ответа")
+            # Фоновая задача могла ждать записи своего бюджета и ещё не обратиться к модели.
+            if reserve_attempt is None:
+                health.llm_failure("истекло время ожидания ответа")
             raise LLMUnavailable("истекло время ожидания ответа") from error
         except LLMUnavailable as error:
             health.llm_failure(str(error))
@@ -588,6 +599,7 @@ class LLMClient:
         validate: Callable[[str], bool] | None = None,
         only: set[str] | None = None,
         priority: int = REQUEST,
+        reserve_attempt: ReserveAttempt | None = None,
     ) -> Reply:
         """Первый годный ответ по цепочке. `validate` бракует ответ — тогда переспрашиваем более сильную модель.
 
@@ -651,14 +663,14 @@ class LLMClient:
                         waiting_for_route.append(provider)
                     continue
             result = await self._try_route(provider, first, system, user, temperature, validate, errors, failed_routes,
-                                           priority=budget_priority,
+                                           priority=budget_priority, reserve_attempt=reserve_attempt,
                                            timeout=attempt.deadline - loop.time(),
                                            direct_fallback=first is not None and not skip_direct)
             if result in (_ROUTE_FAILED, _REGION_BLOCKED):
                 fallback = None if first else proxy_for(provider)
                 if first or fallback:
                     result = await self._try_route(provider, fallback, system, user, temperature, validate, errors,
-                                                   failed_routes, priority=budget_priority)
+                                                   failed_routes, priority=budget_priority, reserve_attempt=reserve_attempt)
                 if result in (_ROUTE_FAILED, _REGION_BLOCKED):
                     prefer_new_backend = True
                     if provider.proxy and provider.proxy == config.VPN_PROXY_URL:
@@ -712,7 +724,7 @@ class LLMClient:
                     continue
                 if proxy := proxy_for(provider):
                     result = await self._try_route(provider, proxy, system, user, temperature, validate, errors,
-                                                   failed_routes, priority=budget_priority)
+                                                   failed_routes, priority=budget_priority, reserve_attempt=reserve_attempt)
                     if isinstance(result, Reply):
                         self.last_reply = LastReply(result.model, time.time(), priority, rejected)
                         return result
@@ -739,26 +751,37 @@ class LLMClient:
         log.warning("%s зависает %d раз подряд — пропускаем её %.0f с", provider.label, stalls, pause)
 
     async def _try_route(self, provider, proxy, system, user, temperature, validate, errors, failed_routes,
-                         *, timeout=None, direct_fallback=False, priority=REQUEST):
+                         *, timeout=None, direct_fallback=False, priority=REQUEST, reserve_attempt=None):
         managed = bool(proxy and proxy == config.VPN_PROXY_URL)
         active = VPN_CLIENT.current if managed else None
         route = (provider.name, proxy, active.fingerprint if active else None)
         if route in failed_routes:
             return _ROUTE_FAILED
 
-        async def counted_ask():
-            # Проверка и увеличение счётчика идут без передачи управления: другой запрос, повтор
-            # или запасной маршрут не могут потратить уже зарезервированный остаток.
+        reserved_on = None
+        if reserve_attempt is not None:
+            if managed and _vpn_unavailable(provider):
+                return _ROUTE_FAILED
             if not self.budget_allows(provider, priority):
                 return f"{provider.label}: остаток сохранён для более важных запросов"
-            await self.count_request(provider.label)
-            return await self._ask(provider, system, user, temperature, validate, proxy)
+            # Запись может ждать PostgreSQL. У неё общий срок complete(), а таймер сети начинается ниже.
+            reserved_on = datetime.now(timezone.utc).date()
+            if not await reserve_attempt():
+                raise RequestLimitReached
+
+        if not self.budget_allows(provider, priority):
+            return f"{provider.label}: остаток сохранён для более важных запросов"
+        await self.count_request(provider.label)
+        # Пока сохранялись счётчики, могли начаться новые сутки. Учитываем их до отправки.
+        while reserve_attempt is not None and reserved_on != (today := datetime.now(timezone.utc).date()):
+            reserved_on = today
+            if not await reserve_attempt():
+                raise RequestLimitReached
 
         try:
-            result = await asyncio.wait_for(
-                counted_ask(),
-                timeout=min(provider.timeout, config.LLM_PROVIDER_TIMEOUT) if timeout is None else timeout,
-            )
+            network_timeout = min(provider.timeout, config.LLM_PROVIDER_TIMEOUT) if timeout is None else timeout
+            async with asyncio.timeout(network_timeout):
+                result = await self._ask(provider, system, user, temperature, validate, proxy)
             if direct_fallback and result == _OVERLOADED:
                 result = _ROUTE_FAILED
         except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError) as error:

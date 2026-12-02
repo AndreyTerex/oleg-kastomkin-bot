@@ -4,14 +4,13 @@ from __future__ import annotations
 import random
 import re
 import unicodedata
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 
 import quiz_bank
 
 TOPICS = {"science": "Наука", "games": "Игры", "culture": "Культура",
           "geography": "География", "lol": "League of Legends"}
-HISTORY_LIMIT = 80
 
 
 @dataclass(frozen=True)
@@ -38,6 +37,12 @@ class Question:
             if is_correct(guess, answers[0], answers[1:]):
                 return reaction
         return None
+
+    @classmethod
+    def from_record(cls, card: dict) -> Question:
+        return cls(card["topic"], card["text"], card["answer"], card["hint"], card["explanation"],
+                   tuple(card["source"]), tuple(card["aliases"]),
+                   tuple((tuple(guesses), reaction) for guesses, reaction in card["traps"]))
 
 
 def normalize(text: str) -> str:
@@ -103,9 +108,17 @@ LOCAL_QUESTIONS = {
 }
 
 
-def local_question(recent: Sequence[str] = (), *, topic: str = "mixed") -> Question:
-    """Карточка из банка: сначала ещё не сыгранные, после полного круга — самые давние."""
+def local_question(recent: Sequence[str] = (), *, topic: str = "mixed",
+                   extra: Iterable[Question] = ()) -> Question | None:
+    used = set(recent)
+    remaining = {key: [q for q in cards if q.history_key not in used]
+                 for key, cards in LOCAL_QUESTIONS.items()}
+    for q in extra:
+        if q.history_key not in used:
+            remaining[q.topic].append(q)
     if topic == "mixed":
-        topic = least_recent(LOCAL_QUESTIONS, [key.partition(":")[0] for key in recent])
-    cards = {q.history_key: q for q in LOCAL_QUESTIONS[topic]}
-    return cards[least_recent(cards, recent)]
+        topics = [key for key, cards in remaining.items() if cards]
+        if not topics:
+            return None
+        topic = least_recent(topics, [key.partition(":")[0] for key in recent])
+    return random.choice(remaining[topic]) if remaining[topic] else None
