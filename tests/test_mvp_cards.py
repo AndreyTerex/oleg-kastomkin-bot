@@ -1,4 +1,5 @@
 import asyncio
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -25,7 +26,7 @@ class Message:
         self.channel = channel
         self.guild = channel.guild
         self.author = channel.author
-        self.created_at = datetime.now(timezone.utc)
+        self.created_at = datetime.fromtimestamp(time.time(), timezone.utc)
         self.content = content or ""
         self.options = options
 
@@ -56,9 +57,13 @@ class Channel:
         self.guild = guild
         self.author = guild.me
         self.can_read_history = True
+        self.can_send = True
         self.sent = []
 
     async def send(self, content=None, **options):
+        if not self.can_send:
+            response = SimpleNamespace(status=403, reason="Forbidden")
+            raise discord.Forbidden(response, {"code": 50013, "message": "Missing Permissions"})
         message = Message(self, 1000 + len(self.sent), content, **options)
         self.sent.append(message)
         return message
@@ -71,7 +76,7 @@ class Channel:
 
     def permissions_for(self, member):
         assert member == self.guild.me
-        return discord.Permissions(read_message_history=self.can_read_history)
+        return discord.Permissions(read_message_history=self.can_read_history, send_messages=self.can_send)
 
     async def history(self, *, after, before, oldest_first, limit):
         if not self.can_read_history:
@@ -316,5 +321,135 @@ def test_restart_recovers_interrupted_result_delivery_once(match, monkeypatch, l
         assert len(match.channel.sent) == 2
         assert match.game["mvp_poll"]["result_id"] == match.channel.sent[1].id
         assert match.awards() == {11: 0, 12: 1, 13: 0, 14: 0}
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    wall_clock = Mock(return_value=1_800_000_000)
+    monkeypatch.setattr(time, "time", wall_clock)
+    return wall_clock
+
+
+def test_missing_send_permission_announces_match_then_opens_full_ballot_after_restart(match, clock):
+    async def scenario():
+        match.channel.can_send = False
+        report = await match.report()
+        public = [reply for reply in report.replies if not reply.options.get("ephemeral")]
+        assert len(public) == 1
+        notice = public[0]
+        assert notice.options.get("view") is None
+        assert "син" in notice.text.lower() and "побед" in notice.text.lower()
+        assert "mvp" in notice.text.lower() or "голос" in notice.text.lower()
+        assert "разреш" in notice.text.lower() or "прав" in notice.text.lower()
+        assert any(isinstance(reply.options.get("view"), lobby.UndoResultView) and reply.options.get("ephemeral")
+                   for reply in report.replies)
+        assert not match.game["mvp_poll"].get("card_id")
+        assert match.game["mvp_poll"]["votes"] == {}
+        assert match.channel.sent == []
+
+        match.restart()
+        clock.return_value += 7200
+        await match.lobby.mvp.tick()
+        assert match.channel.sent == []
+        assert not match.game["mvp_poll"].get("closed")
+        match.channel.can_send = True
+        clock.return_value += 600
+        await match.lobby.mvp.tick()
+        await match.lobby.mvp.tick()
+        assert len(match.channel.sent) == 1
+        card = match.channel.sent[0]
+        assert match.game["mvp_poll"]["card_id"] == card.id
+        assert {button.label for button in card.options["view"].children} == set(NAMES.values())
+        assert match.game["mvp_poll"]["ends_at"] == clock.return_value + 300
+        clock.return_value += 299
+        await match.vote(11, 12)
+        await match.vote(13, 12)
+        assert match.game["mvp_poll"]["votes"] == {"11": 12, "13": 12}
+        assert len(match.channel.sent) == 1
+        clock.return_value += 1
+        await match.lobby.mvp.tick()
+        assert len(match.channel.sent) == 2
+        assert match.game["mvp_poll"]["result_id"] == match.channel.sent[1].id
+        assert match.game["mvp"] == [12]
+        assert match.awards()[12] == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("http_delay", "restart_delay"), [(0, 90), (0, 7200), (600, 90)],
+                         ids=["before-deadline", "after-deadline", "rate-limited"])
+def test_initial_card_lost_receipt_keeps_original_deadline_after_restart(match, clock, monkeypatch, http_delay, restart_delay):
+    async def scenario():
+        sent_at = clock.return_value + http_delay
+        send = match.channel.send
+
+        async def send_without_receipt(*args, **kwargs):
+            clock.return_value += http_delay
+            await send(*args, **kwargs)
+            raise TimeoutError("Discord accepted the message but the response was lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(match.channel, "send", send_without_receipt)
+            await match.report()
+        assert len(match.channel.sent) == 1
+        card = match.channel.sent[0]
+        assert card.options["view"] is not None
+        assert not match.game["mvp_poll"].get("card_id")
+        clock.return_value += restart_delay
+        match.restart()
+        await match.lobby.mvp.tick()
+        assert match.game["mvp_poll"]["card_id"] == card.id
+        assert match.game["mvp_poll"]["ends_at"] == sent_at + 300
+        if restart_delay < 300:
+            assert len(match.channel.sent) == 1
+            assert f"<t:{sent_at + 300}:R>" in card.text
+            restored = match.bot.add_view.call_args
+            assert restored.kwargs["message_id"] == card.id
+            await match.vote(11, 13, view=restored.args[0])
+            assert match.game["mvp_poll"]["votes"] == {"11": 13}
+            clock.return_value = sent_at + 300
+        await match.lobby.mvp.tick()
+        await match.lobby.mvp.tick()
+        assert len(match.channel.sent) == 2
+        assert match.game["mvp_poll"]["result_id"] == match.channel.sent[1].id
+        assert match.channel.sent[0].options.get("view") is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("network_failure", [False, True], ids=["delayed-discord-send", "failed-first-attempt"])
+def test_ballot_displays_full_deadline_from_actual_discord_publication(match, clock, monkeypatch, network_failure):
+    async def scenario():
+        send = match.channel.send
+
+        async def first_attempt(*args, **kwargs):
+            if network_failure:
+                raise OSError("Connection lost before Discord received the request")
+            clock.return_value += 600
+            return await send(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(match.channel, "send", first_attempt)
+            await match.report()
+        if network_failure:
+            assert match.channel.sent == []
+            clock.return_value += 7200
+            match.restart()
+            await match.lobby.mvp.tick()
+        assert len(match.channel.sent) == 1
+        card = match.channel.sent[0]
+        deadline = int(card.created_at.timestamp()) + 300
+        assert match.game["mvp_poll"]["ends_at"] == deadline
+        assert f"<t:{deadline}:R>" in card.text
+        clock.return_value = deadline - 1
+        await match.vote(11, 12)
+        assert match.game["mvp_poll"]["votes"] == {"11": 12}
+        assert len(match.channel.sent) == 1
+        clock.return_value = deadline
+        await match.lobby.mvp.tick()
+        assert len(match.channel.sent) == 2
+        assert match.game["mvp_poll"]["result_id"] == match.channel.sent[1].id
 
     asyncio.run(scenario())

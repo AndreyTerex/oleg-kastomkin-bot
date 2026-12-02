@@ -37,7 +37,7 @@ def new_poll(guild, teams, channel_id, title, description, minutes):
             names[str(uid)] = member.display_name if member else f"Игрок · {uid}"
     return {
         "teams": [list(team) for team in teams], "names": names, "channel_id": channel_id,
-        "title": title, "description": description, "ends_at": int(time.time() + minutes * 60),
+        "title": title, "description": description, "duration_seconds": minutes * 60,
         "votes": {},
     }
 
@@ -136,7 +136,8 @@ class MvpPolls:
                 view.latest_webhook = interaction.followup
                 game = self.stats.game(*key)
                 poll = game and game["mvp_poll"]
-                if (poll and not poll.get("closed") and time.time() < poll["ends_at"]
+                if (poll and (poll.get("card_id") or "card_attempt" in poll)
+                        and not poll.get("closed") and time.time() < poll["ends_at"]
                         and len(poll["votes"]) < len(poll["names"])):
                     voter = str(interaction.user.id)
                     if voter not in poll["names"] or str(candidate) not in poll["names"]:
@@ -166,7 +167,7 @@ class MvpPolls:
         poll = game["mvp_poll"]
         view = self.active.get(key)
         if view and (not poll.get("card_id") or poll.get("closed") or time.time() >= poll["ends_at"]
-                or view.shown_count != len(poll["votes"])
+                or poll.get("deadline_needs_edit") or view.shown_count != len(poll["votes"])
                 or len(poll["votes"]) == len(poll["names"])):
             await self.sync(key)
 
@@ -181,9 +182,11 @@ class MvpPolls:
 
     def remember_undo(self, key, poll, round_no):
         """Called inside the same transaction that removes the game and revokes its awards."""
-        messages = [poll[k] for k in ("card_id", "result_id") if poll.get(k)]
+        messages = [poll[k] for k in ("card_id", "result_id", "notice_id") if poll.get(k)]
         marker = f"Матч №{key[1]}"
         attempts = []
+        if "notice_attempt" in poll:
+            attempts.append([poll["notice_attempt"], poll["title"], f"{marker} · Ожидание голосования"])
         if "card_attempt" in poll:
             attempts.append([poll["card_attempt"], poll["title"], marker])
         if "result_attempt" in poll:
@@ -233,6 +236,27 @@ class MvpPolls:
                 self.forget(key)
                 return None
             poll = game["mvp_poll"]
+            channel = channel or self.bot.get_channel(poll["channel_id"])
+            if channel is None:
+                channel = await self.bot.fetch_channel(poll["channel_id"])
+            side = 0 if poll["teams"][0] == game["winners"] else 1
+            marker = f"Матч №{key[1]}"
+            if followup is not None:
+                view.reporting_webhook = view.latest_webhook = followup
+            if poll.get("card_id"):
+                card = channel.get_partial_message(poll["card_id"])
+            else:
+                card = await self.recover_receipt(channel, poll, "card", poll["title"], marker)
+                if card is not None:
+                    self.bot.add_view(view, message_id=card.id)
+                else:
+                    try:
+                        card = await self.open_ballot(key, game, channel, side, marker, view)
+                    except discord.Forbidden:
+                        if followup is None:
+                            raise
+                        return await self.notify_pending(poll, side, marker, followup)
+
             if not poll.get("closed") and (time.time() >= poll["ends_at"] or len(poll["votes"]) == len(poll["names"])):
                 async with async_atomic(self.stats.store):
                     leaders = mvp_winners(poll["votes"]) if len(poll["votes"]) >= 2 else []
@@ -243,23 +267,14 @@ class MvpPolls:
                         await self.stats.set_mvp(*key, leaders)
                     poll["closed"] = True
 
-            channel = channel or self.bot.get_channel(poll["channel_id"])
-            if channel is None:
-                channel = await self.bot.fetch_channel(poll["channel_id"])
-            side = 0 if poll["teams"][0] == game["winners"] else 1
-            marker = f"Матч №{key[1]}"
-            if followup is not None:
-                view.reporting_webhook = view.latest_webhook = followup
-            if not poll.get("card_id"):
-                card = await self.send_once(key, poll, channel, "card", match_card(poll, side, marker),
-                                            view=None if poll.get("closed") else view, followup=view.latest_webhook)
-            else:
-                card = channel.get_partial_message(poll["card_id"])
             if poll.get("closed") and not poll.get("delivered"):
                 if not poll.get("result_id"):
                     result = result_card(game, marker)
                     result.url = f"https://discord.com/channels/{key[0]}/{poll['channel_id']}/{card.id}"
-                    await self.send_once(key, poll, channel, "result", result, followup=view.latest_webhook)
+                    if await self.recover_receipt(channel, poll, "result", result.title, result.footer.text) is None:
+                        async with async_atomic(self.stats.store):
+                            poll["result_attempt"] = time.time()
+                        await self.send_tracked(key, poll, channel, "result", result, followup=view.latest_webhook)
                 try:
                     await self.edit_card(card, view, embed=match_card(poll, side, marker), view=None)
                 except discord.NotFound:
@@ -267,9 +282,12 @@ class MvpPolls:
                 async with async_atomic(self.stats.store):
                     poll["delivered"] = True
                 self.forget(key)
-            elif not poll.get("closed") and view.shown_count != len(poll["votes"]):
+            elif not poll.get("closed") and (poll.get("deadline_needs_edit") or view.shown_count != len(poll["votes"])):
                 await self.edit_card(card, view, embed=match_card(poll, side, marker))
                 view.shown_count = len(poll["votes"])
+                if poll.get("deadline_needs_edit"):
+                    async with async_atomic(self.stats.store):
+                        poll.pop("deadline_needs_edit", None)
             return card
 
     @staticmethod
@@ -285,39 +303,79 @@ class MvpPolls:
         if not channel.permissions_for(channel.guild.me).read_message_history:
             raise MissingMessageHistory("Для сверки доставки MVP нужно право «Читать историю сообщений».")
         after = datetime.fromtimestamp(attempted - 2, timezone.utc)
-        before = datetime.fromtimestamp(attempted + 300, timezone.utc)
+        # A Discord rate limit can delay the actual post well past the start of the request.
+        before = datetime.fromtimestamp(time.time() + 2, timezone.utc)
         async for message in channel.history(after=after, before=before, oldest_first=True, limit=None):
             if (message.author.id == self.bot.user.id and message.embeds
                     and message.embeds[0].footer.text == footer and message.embeds[0].title == title):
                 return message
         return None
 
-    async def send_once(self, key, poll, channel, kind, embed, *, followup=None, **options):
-        # If Discord accepted a previous attempt just before a crash, recover its ID before posting again.
+    async def open_ballot(self, key, game, channel, side, marker, view):
+        poll = game["mvp_poll"]
+        duration = poll.get("duration_seconds")
+        if duration is None:
+            # Older records only saved a deadline, based on the time the game was reported.
+            duration = max(1, round((poll["ends_at"] - game["at"]) / 60)) * 60
+        async with async_atomic(self.stats.store):
+            attempted = time.time()
+            poll["duration_seconds"] = duration
+            poll["card_attempt"] = attempted
+            poll["ends_at"] = int(attempted + duration)
+            poll.pop("closed", None)
+        return await self.send_tracked(key, poll, channel, "card", match_card(poll, side, marker), view=view)
+
+    async def notify_pending(self, poll, side, marker, followup):
+        if poll.get("notice_id") or "notice_attempt" in poll:
+            return None
+        embed = discord.Embed(title=poll["title"], description=poll["description"],
+                              colour=(0x5865F2, 0xD94854)[side])
+        embed.add_field(name="MVP", inline=False, value=(
+            "Голосование откроется, когда у Олега появится право отправлять сообщения в этот канал."
+        ))
+        embed.set_footer(text=f"{marker} · Ожидание голосования")
+        async with async_atomic(self.stats.store):
+            poll["notice_attempt"] = time.time()
+        message = await followup.send(embed=embed, wait=True, ephemeral=False,
+                                      allowed_mentions=discord.AllowedMentions.none())
+        await self.save_receipt(poll, "notice", message)
+        return message
+
+    async def recover_receipt(self, channel, poll, kind, title, footer):
+        # A network error or a crash may have lost the receipt for an already public message.
         stamp = f"{kind}_attempt"
-        message = None
-        if stamp in poll:
-            message = await self.find_sent(channel, poll[stamp], embed.title, embed.footer.text)
-            if message and options.get("view") is not None:
-                self.bot.add_view(options["view"], message_id=message.id)
-        if message is None:
-            async with async_atomic(self.stats.store):
-                poll[stamp] = time.time()
-            nonce = hashlib.blake2s(f"mvp:{key[0]}:{key[1]}:{kind}".encode(), digest_size=12).hexdigest()
-            options.update(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        if stamp not in poll:
+            return None
+        message = await self.find_sent(channel, poll[stamp], title, footer)
+        if message is not None:
+            await self.save_receipt(poll, kind, message)
+        return message
+
+    async def send_tracked(self, key, poll, channel, kind, embed, *, followup=None, **options):
+        nonce = hashlib.blake2s(f"mvp:{key[0]}:{key[1]}:{kind}".encode(), digest_size=12).hexdigest()
+        options.update(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        try:
+            message = await channel.send(nonce=nonce, **options)
+        except discord.Forbidden:
             try:
-                message = await channel.send(nonce=nonce, **options)
-            except discord.Forbidden:
-                try:
-                    if followup is None:
-                        raise
-                    message = await followup.send(wait=True, ephemeral=False, **options)
-                except (discord.Forbidden, discord.NotFound):
-                    # Explicit rejections leave nothing to reconcile on the next attempt.
-                    async with async_atomic(self.stats.store):
-                        poll.pop(stamp, None)
+                if followup is None:
                     raise
+                message = await followup.send(wait=True, ephemeral=False, **options)
+            except (discord.Forbidden, discord.NotFound):
+                # Explicit rejections leave nothing to reconcile on the next attempt.
+                async with async_atomic(self.stats.store):
+                    poll.pop(f"{kind}_attempt", None)
+                raise
+        await self.save_receipt(poll, kind, message)
+        return message
+
+    async def save_receipt(self, poll, kind, message):
         async with async_atomic(self.stats.store):
             poll[f"{kind}_id"] = message.id
-            poll.pop(stamp, None)
-        return message
+            poll.pop(f"{kind}_attempt", None)
+            if kind == "card" and poll.get("duration_seconds"):
+                # Count from publication, even if Discord made the sender wait for a rate limit.
+                ends_at = int(message.created_at.timestamp() + poll["duration_seconds"])
+                if ends_at > poll["ends_at"]:
+                    poll["ends_at"] = ends_at
+                    poll["deadline_needs_edit"] = True
